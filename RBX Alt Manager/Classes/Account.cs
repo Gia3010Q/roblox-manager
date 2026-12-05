@@ -5,9 +5,11 @@ using RBX_Alt_Manager.Forms;
 using RestSharp;
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Management;
 using System.Net;
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
@@ -490,6 +492,9 @@ namespace RBX_Alt_Manager
         {
             Code = "";
 
+            if (string.IsNullOrEmpty(response?.Content))
+                return false;
+
             Match match = Regex.Match(response.Content, "Roblox.GameLauncher.joinPrivateGame\\(\\d+\\,\\s*'(\\w+\\-\\w+\\-\\w+\\-\\w+\\-\\w+)'");
 
             if (match.Success && match.Groups.Count == 2)
@@ -500,6 +505,48 @@ namespace RBX_Alt_Manager
             }
 
             return false;
+        }
+
+        /// <summary>
+        /// Safely extracts the Roblox browser tracker ID (<c>-b &lt;id&gt;</c>) from a process command line.
+        /// Returns false if the process exited, is inaccessible/elevated, or has no tracker ID argument.
+        /// </summary>
+        private static bool TryGetBrowserTrackerId(Process process, out string trackerId)
+        {
+            trackerId = string.Empty;
+
+            if (process == null)
+                return false;
+
+            string commandLine;
+
+            try
+            {
+                // WMI returns null or throws when the process exited or runs at higher privilege.
+                commandLine = process.GetCommandLine();
+            }
+            catch (Win32Exception)
+            {
+                return false;
+            }
+            catch (InvalidOperationException)
+            {
+                return false;
+            }
+            catch (ManagementException)
+            {
+                return false;
+            }
+
+            if (string.IsNullOrEmpty(commandLine))
+                return false;
+
+            Match trackerMatch = Regex.Match(commandLine, @"\-b (\d+)");
+            if (!trackerMatch.Success)
+                return false;
+
+            trackerId = trackerMatch.Groups[1].Value;
+            return !string.IsNullOrEmpty(trackerId);
         }
 
         public async Task<string> JoinServer(long PlaceID, string JobID = "", bool FollowUser = false, bool JoinVIP = false, bool Internal = false) // oh god i am not refactoring everything to be async im sorry
@@ -524,14 +571,14 @@ namespace RBX_Alt_Manager
                 {
                     try
                     {
-                        foreach(Process proc in Process.GetProcessesByName("RobloxPlayerBeta"))
+                        foreach (Process proc in Process.GetProcessesByName("RobloxPlayerBeta"))
                         {
-                            var TrackerMatch = Regex.Match(proc.GetCommandLine(), @"\-b (\d+)");
-                            string TrackerID = TrackerMatch.Success ? TrackerMatch.Groups[1].Value : string.Empty;
-
-                            if (TrackerID == BrowserTrackerID)
+                            try
                             {
-                                try // ignore ObjectDisposedExceptions
+                                if (!TryGetBrowserTrackerId(proc, out string TrackerID) || TrackerID != BrowserTrackerID)
+                                    continue;
+
+                                try // ignore ObjectDisposedExceptions and transient process-exit/access errors
                                 {
                                     proc.CloseMainWindow();
                                     await Task.Delay(250);
@@ -539,7 +586,13 @@ namespace RBX_Alt_Manager
                                     await Task.Delay(250);
                                     proc.Kill();
                                 }
-                                catch { }
+                                catch (Win32Exception) { }
+                                catch (InvalidOperationException) { }
+                                catch (Exception) { }
+                            }
+                            finally
+                            {
+                                proc.Dispose();
                             }
                         }
                     }
@@ -571,7 +624,7 @@ namespace RBX_Alt_Manager
 
                         if (result.StatusCode == HttpStatusCode.OK)
                         {
-                            if (ParseAccessCode(response, out string Code))
+                            if (ParseAccessCode(result, out string Code))
                             {
                                 JoinVIP = true;
                                 AccessCode = Code;
@@ -634,6 +687,8 @@ namespace RBX_Alt_Manager
                             Roblox.Arguments = string.Format("--app -t {0} -j \"https://assetgame.roblox.com/game/PlaceLauncher.ashx?request=RequestFollowUser&userId={1}\"", Ticket, PlaceID);
                         else
                             Roblox.Arguments = string.Format("--app -t {0} -j \"https://assetgame.roblox.com/game/PlaceLauncher.ashx?request=RequestGame{3}&placeId={1}{2}&isPlayTogetherGame=false\"", Ticket, PlaceID, "&gameId=" + JobID, string.IsNullOrEmpty(JobID) ? "" : "Job");
+
+                        Process.Start(Roblox);
                     });
 
                     _ = Task.Run(AdjustWindowPosition);
@@ -694,20 +749,26 @@ namespace RBX_Alt_Manager
 
                 foreach (var process in Process.GetProcessesByName("RobloxPlayerBeta").Reverse())
                 {
-                    if (process.MainWindowHandle == IntPtr.Zero) continue;
+                    try
+                    {
+                        if (process.MainWindowHandle == IntPtr.Zero) continue;
 
-                    string CommandLine = process.GetCommandLine();
+                        if (!TryGetBrowserTrackerId(process, out string TrackerID) || TrackerID != BrowserTrackerID)
+                            continue;
 
-                    var TrackerMatch = Regex.Match(CommandLine, @"\-b (\d+)");
-                    string TrackerID = TrackerMatch.Success ? TrackerMatch.Groups[1].Value : string.Empty;
+                        Found = true;
 
-                    if (TrackerID != BrowserTrackerID) continue;
+                        MoveWindow(process.MainWindowHandle, PosX, PosY, Width, Height, true);
 
-                    Found = true;
-
-                    MoveWindow(process.MainWindowHandle, PosX, PosY, Width, Height, true);
-
-                    break;
+                        break;
+                    }
+                    catch (Win32Exception) { }
+                    catch (InvalidOperationException) { }
+                    catch (ManagementException) { }
+                    finally
+                    {
+                        process.Dispose();
+                    }
                 }
 
                 if (Found) break;

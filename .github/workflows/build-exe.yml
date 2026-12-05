@@ -1,0 +1,63 @@
+name: Build Release EXE
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Setup NuGet
+        uses: nuget/setup-nuget@v2
+
+      - name: Restore NuGet packages
+        run: nuget restore "RBX Alt Manager.sln"
+
+      - name: Build Release (Any CPU)
+        run: msbuild "RBX Alt Manager.sln" /t:Build /p:Configuration=Release /p:Platform="Any CPU" /m /v:minimal
+
+      - name: Package Release ZIP
+        shell: pwsh
+        run: |
+          $exePath = "build\Release\Roblox Account Manager.exe"
+          if (-not (Test-Path -LiteralPath $exePath)) {
+            throw "Expected output executable not found at $exePath"
+          }
+          Get-ChildItem -Path "build\Release" -Force | Format-Table Name, Length, LastWriteTime
+          New-Item -ItemType Directory -Path "dist" -Force | Out-Null
+          Compress-Archive -Path "build\Release\*" -DestinationPath "dist\Roblox-Account-Manager-3.7.2-fixed.zip" -Force
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Roblox-Account-Manager-3.7.2-fixed
+          path: dist/Roblox-Account-Manager-3.7.2-fixed.zip
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "v3.7.2-fixed"
+          $zip = "dist/Roblox-Account-Manager-3.7.2-fixed.zip"
+          $ErrorActionPreference = "Continue"
+          gh release view $tag *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = "Stop"
+          if ($exists) {
+            gh release upload $tag $zip --clobber
+          } else {
+            gh release create $tag $zip --title "Roblox Account Manager 3.7.2 (Fixed)" --notes "Fixed ClientSettingsPatcher folder discovery/ACL, Account.JoinServer null command-line crash, and AccountBrowser LoginTask #login-button selector."
+          }

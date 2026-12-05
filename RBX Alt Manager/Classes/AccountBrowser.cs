@@ -36,6 +36,50 @@ namespace RBX_Alt_Manager.Classes
         public Vector2 Size = new Vector2(880, 740), Position;
         public int Index = -1;
 
+        private static readonly string[] UsernameSelectors = new string[]
+        {
+            "#login-username",
+            "input[name=\"username\"]",
+            "input[autocomplete=\"username\"]"
+        };
+
+        private static readonly string[] PasswordSelectors = new string[]
+        {
+            "#login-password",
+            "input[name=\"password\"]",
+            "input[type=\"password\"]"
+        };
+
+        private static readonly string[] LoginButtonSelectors = new string[]
+        {
+            "#login-button",
+            "button#login-button",
+            "[data-testid=\"login-button\"]",
+            "form button[type=\"submit\"]",
+            "button[type=\"submit\"]"
+        };
+
+        private static readonly string[] CookieAcceptSelectors = new string[]
+        {
+            "button.cookie-banner-accept-btn",
+            "[data-testid=\"cookie-banner-accept\"]",
+            "#cookie-banner-wrapper button.btn-cta-lg",
+            ".cookie-banner-bg button.btn-cta-lg",
+            ".cookie-consent-banner button.btn-cta-lg"
+        };
+
+        private static readonly string[] ChallengeSelectors = new string[]
+        {
+            "#CaptchaFrame",
+            "#CaptchaFrame2",
+            "iframe[name=\"CaptchaFrame\"]",
+            "iframe[name=\"CaptchaFrame2\"]",
+            "iframe[name=\"game-core-frame\"]",
+            "iframe[src*=\"arkose\"]",
+            "iframe[src*=\"funcaptcha\"]",
+            "#two-step-verification-code-input"
+        };
+
         public AccountBrowser() { }
 
         public AccountBrowser(Account account, string Url = null, string Script = null, Func<Page, Task> PostNavigation = null)
@@ -85,9 +129,11 @@ namespace RBX_Alt_Manager.Classes
                 Random Rng = new Random();
                 int Timeout = AccountManager.General.Exists("ProxyTimeout") ? AccountManager.General.Get<int>("ProxyTimeout") : 3000;
                 int Limit = AccountManager.General.Exists("ProxyTestLimit") ? AccountManager.General.Get<int>("ProxyTestLimit") : 10;
-                List<string> Proxies = File.ReadAllLines(ProxiesPath).ToList();
-
-                Proxies.OrderBy(x => Rng.Next());
+                List<string> Proxies = File.ReadAllLines(ProxiesPath)
+                    .Select(p => p.Trim())
+                    .Where(p => !string.IsNullOrEmpty(p))
+                    .OrderBy(x => Rng.Next())
+                    .ToList();
 
                 for (int i = 0; i < Limit; i++)
                 {
@@ -181,20 +227,211 @@ namespace RBX_Alt_Manager.Classes
 
         public async Task LoginTask(Page page, string Username = "", string Password = "")
         {
+            if (page == null || page.IsClosed) return;
+
+            page.RequestFinished -= Page_RequestFinished;
             page.RequestFinished += Page_RequestFinished;
 
-            await page.EvaluateExpressionAsync(@"document.body.classList.remove(""light-theme"");document.body.classList.add(""dark-theme"");");
+            await TryApplyDarkThemeAsync(page);
+
+            if (string.IsNullOrEmpty(Username) && string.IsNullOrEmpty(Password))
+                return;
 
             try
             {
-                if (!string.IsNullOrEmpty(Username) && await page.WaitForSelectorAsync("#login-username", new WaitForSelectorOptions() { Timeout = 5000 }) != null)
-                    await page.TypeAsync("#login-username", Username);
-                if (!string.IsNullOrEmpty(Password) && await page.WaitForSelectorAsync("#login-password", new WaitForSelectorOptions() { Timeout = 5000 }) != null)
-                    await page.TypeAsync("#login-password", Password);
+                if (await IsAlreadyLoggedInOrRedirectedAsync(page))
+                {
+                    Program.Logger.Info($"[AccountBrowser::LoginTask] Session already logged in or redirected away from login page (URL: {page.Url}); skipping auto-login.");
+                    return;
+                }
 
-                if (!string.IsNullOrEmpty(Username) && !string.IsNullOrEmpty(Password)) await page.ClickAsync("#login-button");
+                await DismissCookieConsentAsync(page);
+
+                if (!string.IsNullOrEmpty(Username))
+                {
+                    IElementHandle usernameInput = await WaitForFirstVisibleElementAsync(page, UsernameSelectors, 8000);
+                    if (usernameInput == null)
+                    {
+                        Program.Logger.Warn("[AccountBrowser::LoginTask] Username input not found on login page; leaving browser open for manual login.");
+                        return;
+                    }
+                    await usernameInput.TypeAsync(Username);
+                }
+
+                IElementHandle passwordInput = null;
+                if (!string.IsNullOrEmpty(Password))
+                {
+                    passwordInput = await WaitForFirstVisibleElementAsync(page, PasswordSelectors, 8000);
+                    if (passwordInput == null)
+                    {
+                        Program.Logger.Warn("[AccountBrowser::LoginTask] Password input not found on login page; leaving browser open for manual login.");
+                        return;
+                    }
+                    await passwordInput.TypeAsync(Password);
+                }
+
+                if (!string.IsNullOrEmpty(Username) && !string.IsNullOrEmpty(Password))
+                {
+                    IElementHandle loginButton = await WaitForFirstVisibleElementAsync(page, LoginButtonSelectors, 5000, requireEnabled: true);
+                    bool submitted = false;
+
+                    if (loginButton != null)
+                    {
+                        try
+                        {
+                            await loginButton.ClickAsync();
+                            submitted = true;
+                        }
+                        catch (Exception clickEx)
+                        {
+                            Program.Logger.Warn($"[AccountBrowser::LoginTask] Failed to click login button ({clickEx.Message}); trying Enter key fallback.");
+                        }
+                    }
+
+                    if (!submitted && passwordInput != null)
+                    {
+                        try
+                        {
+                            await passwordInput.PressAsync("Enter");
+                            submitted = true;
+                        }
+                        catch (Exception enterEx)
+                        {
+                            Program.Logger.Warn($"[AccountBrowser::LoginTask] Enter key fallback failed ({enterEx.Message}).");
+                        }
+                    }
+
+                    if (!submitted)
+                    {
+                        Program.Logger.Warn("[AccountBrowser::LoginTask] Could not find or trigger a login submit control; leaving browser open for manual login.");
+                    }
+                    else
+                    {
+                        await Task.Delay(1500);
+                        if (!page.IsClosed && (browser == null || browser.IsConnected) && await HasManualChallengeAsync(page))
+                            Program.Logger.Warn("[AccountBrowser::LoginTask] CAPTCHA or verification challenge detected; leaving browser open for manual completion.");
+                    }
+                }
             }
-            catch (Exception ex) { Program.Logger.Error($"An exception was caught while trying to automatically log in: {ex}"); }
+            catch (Exception ex)
+            {
+                Program.Logger.Warn($"[AccountBrowser::LoginTask] Auto-login could not complete ({ex.Message}); leaving browser open for manual completion.");
+            }
+        }
+
+        private static async Task TryApplyDarkThemeAsync(Page targetPage)
+        {
+            try
+            {
+                await targetPage.EvaluateExpressionAsync(@"if (document.body) { document.body.classList.remove(""light-theme""); document.body.classList.add(""dark-theme""); }");
+            }
+            catch { }
+        }
+
+        private static async Task<bool> IsAlreadyLoggedInOrRedirectedAsync(Page targetPage)
+        {
+            try
+            {
+                string currentUrl = targetPage.Url ?? string.Empty;
+                if (Uri.TryCreate(currentUrl, UriKind.Absolute, out Uri uri)
+                    && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps)
+                    && (uri.Host.Equals("roblox.com", StringComparison.OrdinalIgnoreCase) || uri.Host.EndsWith(".roblox.com", StringComparison.OrdinalIgnoreCase))
+                    && uri.AbsolutePath.IndexOf("login", StringComparison.OrdinalIgnoreCase) < 0)
+                    return true;
+
+                CookieParam[] cookies = await targetPage.GetCookiesAsync("https://roblox.com/");
+                if (cookies != null && cookies.Any(c => c.Name == ".ROBLOSECURITY"))
+                    return true;
+            }
+            catch { }
+
+            return false;
+        }
+
+        private static async Task DismissCookieConsentAsync(Page targetPage)
+        {
+            foreach (string selector in CookieAcceptSelectors)
+            {
+                try
+                {
+                    IElementHandle button = await targetPage.QuerySelectorAsync(selector);
+                    if (button != null && await button.BoundingBoxAsync() != null)
+                    {
+                        await button.ClickAsync();
+                        await Task.Delay(200);
+                        return;
+                    }
+                }
+                catch { }
+            }
+        }
+
+        private async Task<IElementHandle> WaitForFirstVisibleElementAsync(Page targetPage, string[] selectors, int timeoutMs, bool requireEnabled = false)
+        {
+            if (targetPage == null || targetPage.IsClosed || selectors == null || selectors.Length == 0)
+                return null;
+
+            DateTime deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+
+            try
+            {
+                int initialWait = Math.Min(timeoutMs, 2500);
+                await targetPage.WaitForSelectorAsync(string.Join(", ", selectors), new WaitForSelectorOptions { Visible = true, Timeout = initialWait });
+            }
+            catch (WaitTaskTimeoutException) { }
+            catch (SelectorException) { }
+            catch (Exception ex)
+            {
+                Program.Logger.Warn($"[AccountBrowser::LoginTask] Error while waiting for selector: {ex.Message}");
+                return null;
+            }
+
+            while (!targetPage.IsClosed && (browser == null || browser.IsConnected))
+            {
+                foreach (string selector in selectors)
+                {
+                    try
+                    {
+                        IElementHandle element = await targetPage.QuerySelectorAsync(selector);
+                        if (element == null || await element.BoundingBoxAsync() == null)
+                            continue;
+
+                        if (requireEnabled)
+                        {
+                            bool isDisabled = await targetPage.EvaluateFunctionAsync<bool>(
+                                "el => Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true')",
+                                element);
+                            if (isDisabled)
+                                continue;
+                        }
+
+                        return element;
+                    }
+                    catch { }
+                }
+
+                if (DateTime.UtcNow >= deadline)
+                    break;
+
+                await Task.Delay(200);
+            }
+
+            return null;
+        }
+
+        private static async Task<bool> HasManualChallengeAsync(Page targetPage)
+        {
+            foreach (string selector in ChallengeSelectors)
+            {
+                try
+                {
+                    if (await targetPage.QuerySelectorAsync(selector) != null)
+                        return true;
+                }
+                catch { }
+            }
+
+            return false;
         }
 
         private async void Page_FrameAttached(object sender, FrameEventArgs e)
@@ -219,7 +456,7 @@ namespace RBX_Alt_Manager.Classes
                     {
                         await Task.Delay(500);
 
-                        if (e.Frame.QuerySelectorAsync("#app") == null && e.Frame.QuerySelectorAsync("#root") == null) continue;
+                        if (await e.Frame.QuerySelectorAsync("#app") == null && await e.Frame.QuerySelectorAsync("#root") == null) continue;
 
                         try // :|
                         {
@@ -302,13 +539,14 @@ namespace RBX_Alt_Manager.Classes
 
         private async void Page_RequestFinished(object sender, RequestEventArgs e)
         {
-            Uri Url = new Uri(e.Request.Url);
+            if (page == null || page.IsClosed || e?.Request?.Response == null) return;
+            if (!Uri.TryCreate(e.Request.Url, UriKind.Absolute, out Uri Url)) return;
 
             if (e.Request.Response.Status == HttpStatusCode.OK && e.Request.Method == HttpMethod.Post && Url.Host == "auth.roblox.com")
             {
                 if ((Url.AbsolutePath == "/v2/login" || Url.AbsolutePath == "/v2/signup") && e.Request.PostData != null && Utilities.TryParseJson((string)e.Request.PostData, out JObject LoginData))
                 {
-                    if (LoginData?["password"]?.Value<string>() is string password && !string.IsNullOrEmpty(password) && LoginData?["ctype"].Value<string>() is string loginType && loginType.ToLowerInvariant() == "username")
+                    if (LoginData?["password"]?.Value<string>() is string password && !string.IsNullOrEmpty(password) && LoginData?["ctype"]?.Value<string>() is string loginType && loginType.ToLowerInvariant() == "username")
                         Password = password;
 
                     if ((await page.GetCookiesAsync("https://roblox.com/")).FirstOrDefault(Cookie => Cookie.Name == ".ROBLOSECURITY") is CookieParam Cookie)
