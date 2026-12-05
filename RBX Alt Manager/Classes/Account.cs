@@ -615,18 +615,21 @@ namespace RBX_Alt_Manager
                         using var API = new RestClient("https://apis.roblox.com/");
                         var Response = await API.ExecutePostAsync(Request);
 
-                        if (Response.IsSuccessful && Response.Content.TryParseJson(out dynamic Info) && Info != null)
+                        if (Response.IsSuccessful && Response.Content.TryParseJson(out dynamic Info))
                         {
-                            if (Info.privateServerInviteData != null && Info.privateServerInviteData?.status == "Valid")
+                            if (Info != null)
                             {
-                                QueryParams["privateServerLinkCode"] = (string)Info.privateServerInviteData.linkCode;
-                                PlaceID = Info.privateServerInviteData.placeId;
-                                JobID = $"https://www.roblox.com/games/{PlaceID}?privateServerLinkCode={Info.privateServerInviteData.linkCode as string}";
-                            }
-                            else if (Info.experienceInviteData != null && (string)Info.experienceInviteData?.status == "Valid")
-                            {
-                                PlaceID = Info.experienceInviteData.placeId;
-                                JobID = Info.experienceInviteData.instanceId;
+                                if (Info.privateServerInviteData != null && Info.privateServerInviteData?.status == "Valid")
+                                {
+                                    QueryParams["privateServerLinkCode"] = (string)Info.privateServerInviteData.linkCode;
+                                    PlaceID = Info.privateServerInviteData.placeId;
+                                    JobID = $"https://www.roblox.com/games/{PlaceID}?privateServerLinkCode={Info.privateServerInviteData.linkCode as string}";
+                                }
+                                else if (Info.experienceInviteData != null && (string)Info.experienceInviteData?.status == "Valid")
+                                {
+                                    PlaceID = Info.experienceInviteData.placeId;
+                                    JobID = Info.experienceInviteData.instanceId;
+                                }
                             }
                         }
                     }
