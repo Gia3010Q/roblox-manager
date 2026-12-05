@@ -38,6 +38,23 @@ jobs:
           $item = Get-Item -LiteralPath $exePath
           Write-Host "Built EXE: $($item.FullName) ($($item.Length) bytes), FileVersion=$($item.VersionInfo.FileVersion)"
 
+          $asm = [System.Reflection.Assembly]::Load([System.IO.File]::ReadAllBytes($item.FullName))
+          $resources = $asm.GetManifestResourceNames()
+          $requiredResources = @(
+            "costura.system.runtime.compilerservices.unsafe.dll.compressed",
+            "costura.system.diagnostics.diagnosticsource.dll.compressed",
+            "costura.restsharp.dll.compressed",
+            "costura.system.text.json.dll.compressed",
+            "costura.puppeteersharp.dll.compressed",
+            "costura.puppeteerextrasharp.dll.compressed",
+            "costura.newtonsoft.json.dll.compressed"
+          )
+          $missingResources = $requiredResources | Where-Object { $resources -notcontains $_ }
+          if ($missingResources) {
+            throw "Missing embedded Costura resources: $($missingResources -join ', ')"
+          }
+          Write-Host "Verified all required Costura resources are embedded ($($resources.Count) total resources)."
+
           $liteDir = "dist\lite"
           New-Item -ItemType Directory -Path $liteDir -Force | Out-Null
           Copy-Item -LiteralPath $exePath -Destination $liteDir -Force
