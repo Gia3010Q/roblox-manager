@@ -2,6 +2,7 @@
 using Newtonsoft.Json.Linq;
 using RestSharp;
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
@@ -26,6 +27,7 @@ namespace RBX_Alt_Manager.Classes
 
         private static readonly object PlaceTaskLock = new object();
         private static readonly object BatchTaskLock = new object();
+        private static readonly object PlaceDataLock = new object();
 
         private static Task<JArray> CurrentBatchTask;
         private static Task CurrentPlaceTask;
@@ -34,7 +36,25 @@ namespace RBX_Alt_Manager.Classes
         private static readonly List<long> PendingPlace = new List<long>();
 
         private static readonly Dictionary<long, long> PlaceUniversePair = new Dictionary<long, long>();
-        public static readonly Dictionary<long, GameDetails> PlaceDetails = new Dictionary<long, GameDetails>();
+        public static readonly ConcurrentDictionary<long, GameDetails> PlaceDetails = new ConcurrentDictionary<long, GameDetails>();
+
+        private static bool TryDeserialize<T>(string json, out T result)
+        {
+            result = default;
+            if (string.IsNullOrWhiteSpace(json))
+                return false;
+
+            try
+            {
+                result = JsonConvert.DeserializeObject<T>(json);
+                return result != null;
+            }
+            catch (JsonException ex)
+            {
+                Program.Logger.Error($"[Batch] JSON parse failed: {ex.Message}");
+                return false;
+            }
+        }
 
         /// <summary>
         /// Get an image for the specified Asset
@@ -49,31 +69,30 @@ namespace RBX_Alt_Manager.Classes
             if (AccountManager.General.Get<bool>("DisableImages"))
                 return string.Empty;
 
+            Task<JArray> batchTask;
             lock (BatchTaskLock)
             {
-                if (CurrentBatchTask == null || CurrentBatchTask.IsCompleted || CurrentBatchTask.IsCanceled)
+                PendingBatch.Add(new
                 {
-                    CurrentBatchTask?.Dispose();
+                    requestId = $"{AssetId}:undefined:{Type}:{Size}:{Format}:regular",
+                    type = Type,
+                    targetId = AssetId,
+                    size = Size,
+                    format = Format ?? null
+                });
+
+                if (CurrentBatchTask == null || CurrentBatchTask.IsCompleted)
                     CurrentBatchTask = Task.Run(DoBatchRequest);
-                }
+
+                batchTask = CurrentBatchTask;
             }
 
-            PendingBatch.Add(new
-            {
-                requestId = $"{AssetId}:undefined:{Type}:{Size}:{Format}:regular",
-                type = Type,
-                targetId = AssetId,
-                size = Size,
-                format = Format ?? null
-            });
+            JArray result = await batchTask;
 
-            return await CurrentBatchTask.ContinueWith(task =>
-            {
-                if (CurrentBatchTask.IsFaulted)
-                    throw CurrentBatchTask.Exception;
-
-                return task.Result?.Where(x => x["errorCode"].Value<int>() == 0 && (x["targetId"]?.Value<long>() ?? 0) == AssetId).FirstOrDefault()?["imageUrl"]?.Value<string>() ?? "UNK";
-            });
+            return result?.FirstOrDefault(x =>
+                (x?["errorCode"]?.Value<int?>() ?? -1) == 0 &&
+                (x?["targetId"]?.Value<long?>() ?? 0) == AssetId
+            )?["imageUrl"]?.Value<string>() ?? "UNK";
         }
 
         /// <summary>
@@ -86,25 +105,29 @@ namespace RBX_Alt_Manager.Classes
             if (AccountManager.General.Get<bool>("DisableImages"))
                 return string.Empty;
 
+            Task placeTask;
             lock (PlaceTaskLock)
             {
-                if (CurrentPlaceTask == null || CurrentPlaceTask.IsCompleted || CurrentPlaceTask.IsCanceled)
-                {
-                    CurrentPlaceTask?.Dispose();
+                PendingPlace.Add(PlaceId);
+
+                if (CurrentPlaceTask == null || CurrentPlaceTask.IsCompleted)
                     CurrentPlaceTask = Task.Run(DoPlaceRequest);
-                }
+
+                placeTask = CurrentPlaceTask;
             }
 
-            PendingPlace.Add(PlaceId);
+            await placeTask;
 
-            await CurrentPlaceTask;
+            long universeId;
+            bool hasUniverse;
+            lock (PlaceDataLock)
+            {
+                hasUniverse = PlaceUniversePair.TryGetValue(PlaceId, out universeId);
+            }
 
-            if (CurrentPlaceTask.IsFaulted)
-                throw CurrentPlaceTask.Exception;
+            if (!hasUniverse) return await GetAssetImage(PlaceId);
 
-            if (!PlaceUniversePair.TryGetValue(PlaceId, out long UniverseId)) return await GetAssetImage(PlaceId);
-
-            return await GetImage(UniverseId, "GameIcon", "512x512", "png");
+            return await GetImage(universeId, "GameIcon", "512x512", "png");
         }
 
         private static async Task<JArray> DoBatchRequest()
@@ -113,24 +136,31 @@ namespace RBX_Alt_Manager.Classes
 
             JArray ReturnArray = new JArray();
 
-            while (PendingBatch.Count > 0)
+            while (true)
             {
-                List<object> Pending = new List<object>();
+                List<object> Pending;
+                lock (BatchTaskLock)
+                {
+                    if (PendingBatch.Count == 0)
+                    {
+                        CurrentBatchTask = null;
+                        break;
+                    }
 
-                Pending.AddRange(PendingBatch.GetRange(0, Math.Min(PendingBatch.Count, 100)));
-                PendingBatch.RemoveRange(0, Math.Min(PendingBatch.Count, 100));
+                    int count = Math.Min(PendingBatch.Count, 100);
+                    Pending = PendingBatch.GetRange(0, count);
+                    PendingBatch.RemoveRange(0, count);
+                }
 
                 var Request = new RestRequest("v1/batch", Method.Post);
                 Request.AddJsonBody(Pending.ToArray());
 
                 var Response = await ThumbnailAPI.ExecuteAsync(Request);
 
-                if (!Response.IsSuccessful)
-                    throw new HttpException($"{Response.StatusCode} Batch request failed\nBody: {Pending.ToArray()}\nError: {Response.ErrorMessage}");
+                if (Response == null || !Response.IsSuccessful)
+                    throw new HttpException($"{Response?.StatusCode} Batch request failed\nBody: {Pending.ToArray()}\nError: {Response?.ErrorMessage}");
 
-                JArray Data = JObject.Parse(Response.Content)?["data"]?.Value<JArray>();
-
-                if (Data != null)
+                if (TryDeserialize(Response.Content, out JObject parsed) && parsed["data"] is JArray Data)
                     foreach (JToken Token in Data)
                         ReturnArray.Add(Token);
             }
@@ -142,41 +172,70 @@ namespace RBX_Alt_Manager.Classes
         {
             await Task.Delay(50);
 
-            while (AccountManager.LastValidAccount == null)
-                await Task.Delay(80);
-
-            while (PendingPlace.Count > 0)
+            while (true)
             {
-                List<long> Pending = new List<long>();
+                Account validAccount = AccountManager.LastValidAccount;
+                if (validAccount == null || string.IsNullOrEmpty(validAccount.SecurityToken))
+                {
+                    lock (PlaceTaskLock)
+                    {
+                        PendingPlace.Clear();
+                        CurrentPlaceTask = null;
+                    }
+                    return;
+                }
 
-                Pending.AddRange(PendingPlace.GetRange(0, Math.Min(PendingPlace.Count, 50)));
-                PendingPlace.RemoveRange(0, Math.Min(PendingPlace.Count, 50));
+                List<long> Pending;
+                lock (PlaceTaskLock)
+                {
+                    if (PendingPlace.Count == 0)
+                    {
+                        CurrentPlaceTask = null;
+                        break;
+                    }
 
-                foreach (long PlaceId in new List<long>(Pending))
-                    if (PlaceDetails.ContainsKey(PlaceId))
-                        Pending.Remove(PlaceId);
+                    int count = Math.Min(PendingPlace.Count, 50);
+                    Pending = PendingPlace.GetRange(0, count);
+                    PendingPlace.RemoveRange(0, count);
+                }
+
+                lock (PlaceDataLock)
+                {
+                    Pending.RemoveAll(placeId => PlaceDetails.ContainsKey(placeId));
+                }
 
                 if (Pending.Count == 0) continue;
 
                 var Request = new RestRequest($"v1/games/multiget-place-details?placeIds={string.Join("&placeIds=", Pending.ToArray())}");
+                Request.AddCookie(".ROBLOSECURITY", validAccount.SecurityToken, "/", ".roblox.com");
 
-                Request.AddCookie(".ROBLOSECURITY", AccountManager.LastValidAccount?.SecurityToken, "/", ".roblox.com");
-
-                RestResponse DetailsResponse = await GamesAPI.ExecuteAsync(Request);
-
-                if (DetailsResponse.IsSuccessful)
+                RestResponse DetailsResponse;
+                try
                 {
-                    GameDetails[] Games = JsonConvert.DeserializeObject<GameDetails[]>(DetailsResponse.Content); // JArray Places = JArray.Parse(DetailsResponse.Content);
+                    DetailsResponse = await GamesAPI.ExecuteAsync(Request);
+                }
+                catch (Exception ex)
+                {
+                    Program.Logger.Error($"[Batch::DoPlaceRequest] Request failed: {ex.Message}");
+                    continue;
+                }
 
-                    foreach (GameDetails game in Games)
+                if (DetailsResponse != null && DetailsResponse.IsSuccessful && TryDeserialize(DetailsResponse.Content, out GameDetails[] Games))
+                {
+                    lock (PlaceDataLock)
                     {
-                        long PlaceId = game.placeId; // ["placeId"].Value<long>();
+                        foreach (GameDetails game in Games)
+                        {
+                            if (game == null) continue;
 
-                        if (!PlaceDetails.ContainsKey(PlaceId))
-                            PlaceDetails.Add(PlaceId, game);
+                            long PlaceId = game.placeId;
 
-                        if (!PlaceUniversePair.ContainsKey(PlaceId))
-                            PlaceUniversePair.Add(PlaceId, game.universeId); // game["universeId"].Value<long
+                            if (!PlaceDetails.ContainsKey(PlaceId))
+                                PlaceDetails[PlaceId] = game;
+
+                            if (!PlaceUniversePair.ContainsKey(PlaceId))
+                                PlaceUniversePair[PlaceId] = game.universeId;
+                        }
                     }
                 }
             }
@@ -189,19 +248,29 @@ namespace RBX_Alt_Manager.Classes
 
             var Request = new RestRequest($"v1/assets?assetIds={AssetId}&returnPolicy=PlaceHolder&size=150x150&format=Png&isCircular=false");
 
-            Request.AddCookie(".ROBLOSECURITY", AccountManager.LastValidAccount?.SecurityToken, "/", ".roblox.com");
+            string token = AccountManager.LastValidAccount?.SecurityToken;
+            if (!string.IsNullOrEmpty(token))
+                Request.AddCookie(".ROBLOSECURITY", token, "/", ".roblox.com");
 
-            var Response = await ThumbnailAPI.ExecuteAsync(Request);
+            RestResponse Response;
+            try
+            {
+                Response = await ThumbnailAPI.ExecuteAsync(Request);
+            }
+            catch (Exception ex)
+            {
+                Program.Logger.Error($"[Batch::GetAssetImage] Request failed: {ex.Message}");
+                return "UNK";
+            }
 
-            if (!Response.IsSuccessful) {
-                Program.Logger.Error($"[Batch::GetAssetImage] {Response.StatusCode} Asset Image request failed\nError: {Response.ErrorMessage}\nContent: {Response.Content}");
+            if (Response == null || !Response.IsSuccessful)
+            {
+                Program.Logger.Error($"[Batch::GetAssetImage] {Response?.StatusCode} Asset Image request failed\nError: {Response?.ErrorMessage}\nContent: {Response?.Content}");
                 return "UNK"; // throw new HttpException($"{Response.StatusCode} Asset Image request failed\nError: {Response.ErrorMessage}");
-                              }
+            }
 
-            JArray Data = JObject.Parse(Response.Content)?["data"]?.Value<JArray>();
-
-            if (Data != null && Data.Count > 0)
-                return Data[0]?["imageUrl"]?.Value<string>();
+            if (TryDeserialize(Response.Content, out JObject parsed) && parsed["data"] is JArray Data && Data.Count > 0)
+                return Data[0]?["imageUrl"]?.Value<string>() ?? "UNK";
 
             return "UNK";
         }

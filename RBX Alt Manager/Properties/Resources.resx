@@ -125,7 +125,7 @@
     <value>..\Resources\team_KX4_icon.ico;System.Drawing.Icon, System.Drawing, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a</value>
   </data>
   <data name="AppConfigHash" xml:space="preserve">
-    <value>D0F38F221AD00E1CDEFDE94907C96160208D4245A6C6EA97D97E1ED853AD900A</value>
+    <value>2C254E40C646F1E35B4F14DA2CDE1D2B02E8C4192FCF171729558F3F6D4DBD19</value>
   </data>
   <data name="libsodium" type="System.Resources.ResXFileRef, System.Windows.Forms">
     <value>..\Resources\libsodium.dll;System.Byte[], mscorlib, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>

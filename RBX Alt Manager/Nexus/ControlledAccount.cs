@@ -53,21 +53,38 @@ namespace RBX_Alt_Manager.Nexus
 
             this.Context = Context;
 
-            AccountControl.Instance.ContextList.Add(Context, this);
-            AccountControl.Instance.AccountsView.RefreshObject(this);
+            AccountControl ac = AccountControl.Instance;
+            if (ac != null && Context != null)
+            {
+                lock (ac.ContextListLock)
+                    ac.ContextList[Context] = this;
+
+                RefreshAccountsView(ac);
+            }
 
             Logger.Info($"{Username} has connected");
 
-            new Task(() =>
+            if (!string.IsNullOrEmpty(AutoExecute))
             {
-                if (!string.IsNullOrEmpty(AutoExecute))
+                WebSocketContext connectedContext = Context;
+                Task.Run(async () =>
                 {
                     while (!ClientCanReceive)
-                        Task.Delay(80);
+                    {
+                        if (Status != AccountStatus.Online || this.Context != connectedContext || connectedContext?.WebSocket == null)
+                            return;
 
-                    SendMessage("execute " + AutoExecute);
-                }
-            }).Start();
+                        WebSocketSharp.WebSocketState state = connectedContext.WebSocket.ReadyState;
+                        if (state == WebSocketSharp.WebSocketState.Closing || state == WebSocketSharp.WebSocketState.Closed)
+                            return;
+
+                        await Task.Delay(80).ConfigureAwait(false);
+                    }
+
+                    if (Status == AccountStatus.Online && this.Context == connectedContext && connectedContext?.WebSocket?.ReadyState == WebSocketSharp.WebSocketState.Open)
+                        SendMessage("execute " + AutoExecute);
+                });
+            }
         }
 
         public void Disconnect()
@@ -77,9 +94,81 @@ namespace RBX_Alt_Manager.Nexus
             Status = AccountStatus.Offline;
             ClientCanReceive = false;
 
-            if (Context != null) AccountControl.Instance.ContextList.Remove(Context);
-            
-            AccountControl.Instance.AccountsView.RefreshObject(this);
+            WebSocketContext context = Context;
+            Context = null;
+
+            AccountControl ac = AccountControl.Instance;
+            if (ac != null)
+            {
+                if (context != null)
+                {
+                    lock (ac.ContextListLock)
+                        ac.ContextList.Remove(context);
+                }
+
+                RefreshAccountsView(ac);
+            }
+        }
+
+        private void RefreshAccountsView(AccountControl ac)
+        {
+            if (ac == null || ac.IsDisposed || ac.Disposing || !ac.IsHandleCreated) return;
+
+            var view = ac.AccountsView;
+            if (view == null || view.IsDisposed || view.Disposing) return;
+
+            try
+            {
+                ac.InvokeIfRequired(() =>
+                {
+                    if (!ac.IsDisposed && !ac.Disposing && !view.IsDisposed && !view.Disposing)
+                        view.RefreshObject(this);
+                });
+            }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+        }
+
+        private static void InvokeOnControl(Action<AccountControl> action)
+        {
+            AccountControl ac = AccountControl.Instance;
+            if (ac == null || ac.IsDisposed || ac.Disposing || !ac.IsHandleCreated) return;
+
+            try
+            {
+                ac.InvokeIfRequired(() =>
+                {
+                    if (!ac.IsDisposed && !ac.Disposing)
+                        action(ac);
+                });
+            }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+        }
+
+        private static bool TryGetPayloadValue(Command command, string key, out string value)
+        {
+            value = null;
+            return command?.Payload != null && command.Payload.TryGetValue(key, out value) && value != null;
+        }
+
+        private static bool TryParseIntParts(string value, int expectedCount, out int[] result)
+        {
+            result = null;
+            if (string.IsNullOrWhiteSpace(value)) return false;
+
+            string[] parts = value.Split(',');
+            if (parts.Length != expectedCount) return false;
+
+            int[] parsed = new int[expectedCount];
+            for (int i = 0; i < expectedCount; i++)
+            {
+                if (!int.TryParse(parts[i].Trim(), out parsed[i]))
+                    return false;
+            }
+
+            result = parsed;
+            return true;
         }
 
         public void HandleMessage(string Message)
@@ -88,6 +177,8 @@ namespace RBX_Alt_Manager.Nexus
 
             if (Message.TryParseJson(out Command command))
             {
+                if (command == null || string.IsNullOrEmpty(command.Name)) return;
+
 #if DEBUG
                 if (command.Name != "ping")
                     Console.WriteLine($"{command.Name}: {Message}");
@@ -99,71 +190,94 @@ namespace RBX_Alt_Manager.Nexus
                     ClientCanReceive = true;
                 }
                 else if (command.Name == "Log")
-                    AccountControl.Instance.InvokeIfRequired(() => { AccountControl.Instance.LogMessage(command.Payload["Content"]); });
-                else if (command.Name == "GetText")
-                    SendMessage($"ElementText:{AccountControl.Instance.GetTextFromElement(command.Payload["Name"])}");
-                else if (command.Name == "SetRelaunch" && double.TryParse(command.Payload["Seconds"], out double Delay))
                 {
-                    Logger.Info($"Relaunch Delay for {Username} has been set to {Delay} through Nexus");
-                    RelaunchDelay = Delay;
+                    if (TryGetPayloadValue(command, "Content", out string logContent))
+                        InvokeOnControl(ac => ac.LogMessage(logContent));
                 }
-                else if (command.Name == "SetAutoRelaunch" && !string.IsNullOrEmpty(command.Payload["Content"]) && bool.TryParse(command.Payload["Content"], out bool bRelaunch))
-                    AutoRelaunch = bRelaunch;
-                else if (command.Name == "SetPlaceId" && !string.IsNullOrEmpty(command.Payload["Content"]) && long.TryParse(command.Payload["Content"], out long lPlaceId))
-                    PlaceId = lPlaceId;
-                else if (command.Name == "SetJobId" && !string.IsNullOrEmpty(command.Payload["Content"]))
-                    JobId = command.Payload["Content"];
-                else if (command.Name == "Echo" && !string.IsNullOrEmpty(command.Payload["Content"]))
-                    AccountControl.Instance.EmitMessage(command.Payload["Content"], true);
+                else if (command.Name == "GetText")
+                {
+                    if (TryGetPayloadValue(command, "Name", out string elementName) && !string.IsNullOrEmpty(elementName))
+                    {
+                        string text = string.Empty;
+                        InvokeOnControl(ac => text = ac.GetTextFromElement(elementName));
+                        SendMessage($"ElementText:{text}");
+                    }
+                }
+                else if (command.Name == "SetRelaunch")
+                {
+                    if (TryGetPayloadValue(command, "Seconds", out string secondsStr) && double.TryParse(secondsStr, out double Delay))
+                    {
+                        Logger.Info($"Relaunch Delay for {Username} has been set to {Delay} through Nexus");
+                        RelaunchDelay = Delay;
+                    }
+                }
+                else if (command.Name == "SetAutoRelaunch")
+                {
+                    if (TryGetPayloadValue(command, "Content", out string relaunchStr) && !string.IsNullOrEmpty(relaunchStr) && bool.TryParse(relaunchStr, out bool bRelaunch))
+                        AutoRelaunch = bRelaunch;
+                }
+                else if (command.Name == "SetPlaceId")
+                {
+                    if (TryGetPayloadValue(command, "Content", out string placeIdStr) && !string.IsNullOrEmpty(placeIdStr) && long.TryParse(placeIdStr, out long lPlaceId))
+                        PlaceId = lPlaceId;
+                }
+                else if (command.Name == "SetJobId")
+                {
+                    if (TryGetPayloadValue(command, "Content", out string jobIdStr) && !string.IsNullOrEmpty(jobIdStr))
+                        JobId = jobIdStr;
+                }
+                else if (command.Name == "Echo")
+                {
+                    if (TryGetPayloadValue(command, "Content", out string echoContent) && !string.IsNullOrEmpty(echoContent))
+                        InvokeOnControl(ac => ac.EmitMessage(echoContent, true));
+                }
                 else if (Enum.TryParse(command.Name, out CommandCreateElement elementType))
                 {
-                    if (elementType != CommandCreateElement.NewLine && !(command.Payload.ContainsKey("Name") && command.Payload.ContainsKey("Content")))
+                    if (elementType == CommandCreateElement.NewLine)
+                    {
+                        InvokeOnControl(ac => ac.NewLine());
+                        return;
+                    }
+
+                    if (!TryGetPayloadValue(command, "Name", out string elementName) || string.IsNullOrEmpty(elementName))
+                        return;
+
+                    if (!TryGetPayloadValue(command, "Content", out string elementContent))
                         return;
 
                     Size size = new Size(75, 22);
                     Padding margin = new Padding(3, 2, 3, 3);
 
-                    if (command.Payload != null)
-                    {
-                        if (command.Payload.TryGetValue("Margin", out string Margins))
-                        {
-                            int[] i = Margins.Split(',').Select(int.Parse).ToArray();
+                    if (TryGetPayloadValue(command, "Margin", out string margins) && TryParseIntParts(margins, 4, out int[] marginParts))
+                        margin = new Padding(marginParts[0], marginParts[1], marginParts[2], marginParts[3]);
 
-                            if (i.Count() == 4)
-                                margin = new Padding(i[0], i[1], i[2], i[3]);
-                        }
-
-                        if (command.Payload.TryGetValue("Size", out string Size))
-                        {
-                            int[] i = Size.Split(',').Select(int.Parse).ToArray();
-
-                            if (i.Count() == 2)
-                                size = new Size(i[0], i[1]);
-                        }
-                    }
+                    if (TryGetPayloadValue(command, "Size", out string sizeStr) && TryParseIntParts(sizeStr, 2, out int[] sizeParts))
+                        size = new Size(sizeParts[0], sizeParts[1]);
 
                     switch (elementType)
                     {
                         case CommandCreateElement.CreateButton:
-                            Utilities.InvokeIfRequired(AccountControl.Instance, () => AccountControl.Instance.AddCustomButton(command.Payload["Name"], command.Payload["Content"], size, margin));
+                            InvokeOnControl(ac => ac.AddCustomButton(elementName, elementContent, size, margin));
                             return;
 
                         case CommandCreateElement.CreateTextBox:
-                            Utilities.InvokeIfRequired(AccountControl.Instance, () => AccountControl.Instance.AddCustomTextBox(command.Payload["Name"], command.Payload["Content"], size, margin));
+                            InvokeOnControl(ac => ac.AddCustomTextBox(elementName, elementContent, size, margin));
                             return;
 
                         case CommandCreateElement.CreateNumeric:
-                            if (decimal.TryParse(command.Payload["Content"], out decimal DefaultValue) && int.TryParse(command.Payload["DecimalPlaces"], out int Decimals) && decimal.TryParse(command.Payload["Increment"], out decimal Increment))
-                                Utilities.InvokeIfRequired(AccountControl.Instance, () => AccountControl.Instance.AddCustomNumericUpDown(command.Payload["Name"], DefaultValue, Decimals, Increment, size, margin));
+                            if (TryGetPayloadValue(command, "DecimalPlaces", out string decimalsStr) &&
+                                TryGetPayloadValue(command, "Increment", out string incrementStr) &&
+                                decimal.TryParse(elementContent, out decimal DefaultValue) &&
+                                int.TryParse(decimalsStr, out int Decimals) &&
+                                decimal.TryParse(incrementStr, out decimal Increment))
+                            {
+                                InvokeOnControl(ac => ac.AddCustomNumericUpDown(elementName, DefaultValue, Decimals, Increment, size, margin));
+                            }
 
                             return;
 
                         case CommandCreateElement.CreateLabel:
-                            Utilities.InvokeIfRequired(AccountControl.Instance, () => AccountControl.Instance.AddCustomLabel(command.Payload["Name"], command.Payload["Content"], margin));
-                            return;
-
-                        case CommandCreateElement.NewLine:
-                            Utilities.InvokeIfRequired(AccountControl.Instance, () => AccountControl.Instance.NewLine());
+                            InvokeOnControl(ac => ac.AddCustomLabel(elementName, elementContent, margin));
                             return;
                     }
                 }
@@ -172,9 +286,17 @@ namespace RBX_Alt_Manager.Nexus
 
         public void SendMessage(string Message)
         {
-            if (Status == AccountStatus.Offline) return;
+            if (Status == AccountStatus.Offline || Context?.WebSocket == null || Context.WebSocket.ReadyState != WebSocketSharp.WebSocketState.Open)
+                return;
 
-            Context.WebSocket.Send(Message);
+            try
+            {
+                Context.WebSocket.Send(Message);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn($"[ControlledAccount::SendMessage] Failed to send message to {Username}: {ex.Message}");
+            }
         }
     }
 }

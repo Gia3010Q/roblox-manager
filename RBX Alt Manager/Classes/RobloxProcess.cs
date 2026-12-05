@@ -6,6 +6,7 @@ using System.IO;
 using System.Net.Http;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace RBX_Alt_Manager.Classes
@@ -24,6 +25,8 @@ namespace RBX_Alt_Manager.Classes
         private DateTime DisconnectedTime;
         private string LastLine;
         private System.Timers.Timer WaitForExitTimer;
+        private int _waitTimerBusy;
+        private int _exitedOrDisposed;
 
         const string TimestampRegex = @"[\d+\-]+T[\d+:]+\.\w+Z,[\d.+]+,\w+,\d+[\s+]?";
 
@@ -76,32 +79,51 @@ namespace RBX_Alt_Manager.Classes
 
             DisconnectedTime = DateTime.Now.AddSeconds(90);
 
-            WaitForExitTimer = new System.Timers.Timer(500);
+            WaitForExitTimer = new System.Timers.Timer(500) { AutoReset = true };
             WaitForExitTimer.Elapsed += (s, e) =>
             {
-                if (AccountManager.Watcher.Get<bool>("ExitIfNoConnection") && AccountManager.Watcher.Get<double>("NoConnectionTimeout") is double Timeout && Timeout > 0 && !IsConnected && (DateTime.Now - DisconnectedTime).TotalSeconds is double Seconds && Seconds > Timeout)
-                    KillProcess($"Lost connection for more than {Seconds} second(s)");
+                if (Volatile.Read(ref _exitedOrDisposed) == 1)
+                    return;
+
+                if (Interlocked.Exchange(ref _waitTimerBusy, 1) == 1)
+                    return;
 
                 try
                 {
+                    if (Volatile.Read(ref _exitedOrDisposed) == 1)
+                        return;
+
+                    if (AccountManager.Watcher.Get<bool>("ExitIfNoConnection") && AccountManager.Watcher.Get<double>("NoConnectionTimeout") is double Timeout && Timeout > 0 && !IsConnected && (DateTime.Now - DisconnectedTime).TotalSeconds is double Seconds && Seconds > Timeout)
+                        KillProcess($"Lost connection for more than {Seconds} second(s)");
+
                     if (!RbxProcess.HasExited && !Program.Closed)
                         return;
 
-                    Program.Logger.Info($"{RbxProcess.Id} has exited");
+                    if (Interlocked.Exchange(ref _exitedOrDisposed, 1) == 1)
+                        return;
+
+                    int processId = RbxProcess.Id;
+                    Program.Logger.Info($"{processId} has exited");
 
                     RobloxWatcher.LogFileRead -= ReadLogFile;
 
                     lock (RobloxWatcher.SyncLock)
                     {
                         RobloxWatcher.Instances.Remove(this);
-                        RobloxWatcher.Seen.Remove(RbxProcess.Id);
+                        RobloxWatcher.Seen.Remove(processId);
                     }
 
+                    StreamDisposed = true;
                     LogStream?.Dispose();
+                    WaitForExitTimer?.Stop();
                     WaitForExitTimer?.Dispose();
                     try { RbxProcess.Dispose(); } catch { }
                 }
                 catch (Exception x) { Program.Logger.Error($"[RobloxProcess::ctor] WaitForExit Error: {x}"); }
+                finally
+                {
+                    Interlocked.Exchange(ref _waitTimerBusy, 0);
+                }
             };
             WaitForExitTimer.Start();
         }

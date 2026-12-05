@@ -29,6 +29,7 @@ namespace RBX_Alt_Manager.Forms
         public static WebSocketServer Server;
 
         public Dictionary<WebSocketContext, ControlledAccount> ContextList = new Dictionary<WebSocketContext, ControlledAccount>();
+        public readonly object ContextListLock = new object();
         public List<ControlledAccount> Accounts = new List<ControlledAccount>();
 
         private readonly Dictionary<string, Control> CustomElements = new Dictionary<string, Control>();
@@ -36,6 +37,9 @@ namespace RBX_Alt_Manager.Forms
         private StreamWriter OutputWriter;
 
         private bool SettingsLoaded;
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
 
         public AccountControl()
         {
@@ -45,6 +49,7 @@ namespace RBX_Alt_Manager.Forms
 
             InitializeComponent();
             this.Rescale();
+            Disposed += AccountControl_Disposed;
         }
 
         #region Save File
@@ -65,7 +70,7 @@ namespace RBX_Alt_Manager.Forms
 
                     if (string.IsNullOrEmpty(JSON)) return;
 
-                    Accounts = JsonConvert.DeserializeObject<List<ControlledAccount>>(JSON);
+                    Accounts = JsonConvert.DeserializeObject<List<ControlledAccount>>(JSON) ?? new List<ControlledAccount>();
 
                     foreach (ControlledAccount cAccount in Accounts)
                     {
@@ -151,7 +156,7 @@ namespace RBX_Alt_Manager.Forms
                 ForeColor = ThemeEditor.FormsForeground
             };
 
-            int numberOfLines = Natives.SendMessage(l.Handle.ToInt32(), 0xBA, 0, 0);
+            int numberOfLines = SendMessage(l.Handle, 0xBA, IntPtr.Zero, IntPtr.Zero).ToInt32();
             l.Height = ((l.Font.Height + 2) * numberOfLines) - 6;
 
             bool ScrollToBottom = OutputPanel.VerticalScroll.Value - (OutputPanel.VerticalScroll.Maximum - OutputPanel.Height + 20) > -20;
@@ -215,14 +220,14 @@ namespace RBX_Alt_Manager.Forms
 
             NumericUpDown control = new NumericUpDown
             {
-                DecimalPlaces = DecimalPlaces,
-                Increment = Increment,
+                Minimum = decimal.MinValue,
+                Maximum = decimal.MaxValue,
+                DecimalPlaces = Math.Max(0, Math.Min(99, DecimalPlaces)),
+                Increment = Math.Max(0, Increment),
                 Name = Name,
                 Margin = margin,
                 Size = size,
-                Value = DefaultValue,
-                Minimum = decimal.MinValue,
-                Maximum = decimal.MaxValue
+                Value = DefaultValue
             };
 
             LastControl = control;
@@ -280,6 +285,8 @@ namespace RBX_Alt_Manager.Forms
 
         #region Events
 
+        private static decimal ClampValue(decimal value, decimal min, decimal max) => Math.Max(min, Math.Min(max, value));
+
         private void AccountControl_Load(object sender, EventArgs e)
         {
             cStatus.AspectGetter = delegate (object row)
@@ -293,30 +300,53 @@ namespace RBX_Alt_Manager.Forms
                 AccountStatus.Offline, Resources.offline
             });
 
-            Task Listener = new Task(new Action(OpenServer));
-            Listener.Start();
-
-            try { Listener.Wait(50); }
-            catch (InvalidOperationException x)
+            bool startupErrorHandled = false;
+            Task Listener = Task.Run((Action)OpenServer);
+            _ = Listener.ContinueWith(t =>
             {
-                MessageBox.Show($"{x}", "Account Control", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                if (!startupErrorHandled && t.Exception != null)
+                {
+                    Exception inner = t.Exception.Flatten().InnerException ?? t.Exception;
+                    Program.Logger.Error($"[AccountControl::OpenServer] Nexus server error: {inner}");
+                }
+            }, TaskContinuationOptions.OnlyOnFaulted);
+
+            try
+            {
+                Listener.Wait(50);
+            }
+            catch (AggregateException ex)
+            {
+                startupErrorHandled = true;
+                Exception inner = ex.Flatten().InnerException ?? ex;
+                Program.Logger.Error($"[AccountControl::AccountControl_Load] Failed to start Nexus server: {inner}");
+                MessageBox.Show($"Failed to start Nexus WebSocket server:\n\n{inner.Message}", "Account Control", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                Hide();
+            }
+            catch (Exception ex)
+            {
+                startupErrorHandled = true;
+                Program.Logger.Error($"[AccountControl::AccountControl_Load] Failed to start Nexus server: {ex}");
+                MessageBox.Show($"Failed to start Nexus WebSocket server:\n\n{ex.Message}", "Account Control", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 Hide();
             }
 
             SaveOutputToFileCheck.Checked = AccountManager.AccountControl.Get<bool>("SaveOutput");
             AllowExternalConnectionsCB.Checked = AccountManager.AccountControl.Get<bool>("AllowExternalConnections");
             StartOnLaunch.Checked = AccountManager.AccountControl.Get<bool>("StartOnLaunch");
-            PortNumber.Value = AccountManager.AccountControl.Get<decimal>("NexusPort");
-            RelaunchDelayNumber.Value = AccountManager.AccountControl.Get<decimal>("RelaunchDelay");
-            LauncherDelayNumber.Value = AccountManager.AccountControl.Get<decimal>("LauncherDelayNumber");
+            PortNumber.Value = ClampValue(AccountManager.AccountControl.Get<decimal>("NexusPort"), PortNumber.Minimum, PortNumber.Maximum);
+            RelaunchDelayNumber.Value = ClampValue(AccountManager.AccountControl.Get<decimal>("RelaunchDelay"), RelaunchDelayNumber.Minimum, RelaunchDelayNumber.Maximum);
+            LauncherDelayNumber.Value = ClampValue(AccountManager.AccountControl.Get<decimal>("LauncherDelayNumber"), LauncherDelayNumber.Minimum, LauncherDelayNumber.Maximum);
             AutoMinimizeCB.Checked = AccountManager.AccountControl.Get<bool>("AutoMinimizeEnabled");
             AutoCloseCB.Checked = AccountManager.AccountControl.Get<bool>("AutoCloseEnabled");
             InternetCheckCB.Checked = AccountManager.AccountControl.Get<bool>("InternetCheck");
             UsePresenceCB.Checked = AccountManager.AccountControl.Get<bool>("UsePresence");
-            AutoMinIntervalNum.Value = Math.Max(Math.Min(AccountManager.AccountControl.Get<decimal>("AutoMinimizeInterval"), AutoMinIntervalNum.Minimum), AutoMinIntervalNum.Maximum);
-            AutoCloseIntervalNum.Value = Math.Max(Math.Min(AccountManager.AccountControl.Get<decimal>("AutoCloseInterval"), AutoCloseIntervalNum.Maximum), AutoCloseIntervalNum.Minimum);
-            MaxInstancesNum.Value = Math.Max(Math.Min(AccountManager.AccountControl.Get<int>("MaxInstances"), MaxInstancesNum.Maximum), MaxInstancesNum.Minimum);
-            AutoCloseType.SelectedIndex = AccountManager.AccountControl.Get<int>("AutoCloseType");
+            AutoMinIntervalNum.Value = ClampValue(AccountManager.AccountControl.Get<decimal>("AutoMinimizeInterval"), AutoMinIntervalNum.Minimum, AutoMinIntervalNum.Maximum);
+            AutoCloseIntervalNum.Value = ClampValue(AccountManager.AccountControl.Get<decimal>("AutoCloseInterval"), AutoCloseIntervalNum.Minimum, AutoCloseIntervalNum.Maximum);
+            MaxInstancesNum.Value = ClampValue(AccountManager.AccountControl.Get<int>("MaxInstances"), MaxInstancesNum.Minimum, MaxInstancesNum.Maximum);
+
+            int autoCloseType = AccountManager.AccountControl.Get<int>("AutoCloseType");
+            AutoCloseType.SelectedIndex = (autoCloseType >= 0 && autoCloseType < AutoCloseType.Items.Count) ? autoCloseType : 0;
 
             SettingsLoaded = true;
 
@@ -417,10 +447,30 @@ namespace RBX_Alt_Manager.Forms
 
         private void ClearButton_Click(object sender, EventArgs e) => ScriptBox.Clear();
 
-        private void ClearOutputButton_Click(object sender, EventArgs e) => OutputPanel.Controls.Clear();
+        private void ClearOutputButton_Click(object sender, EventArgs e)
+        {
+            Control[] controls = OutputPanel.Controls.Cast<Control>().ToArray();
+            OutputPanel.SuspendLayout();
+            try
+            {
+                OutputPanel.Controls.Clear();
+                foreach (Control control in controls)
+                    control.Dispose();
+            }
+            finally
+            {
+                OutputPanel.ResumeLayout();
+            }
+        }
 
         private void SaveOutputToFileCheck_CheckedChanged(object sender, EventArgs e)
         {
+            if (!SaveOutputToFileCheck.Checked && OutputWriter != null)
+            {
+                OutputWriter.Dispose();
+                OutputWriter = null;
+            }
+
             AccountManager.AccountControl.Set("SaveOutput", SaveOutputToFileCheck.Checked ? "true" : "false");
             AccountManager.IniSettings.Save("RAMSettings.ini");
         }
@@ -489,13 +539,22 @@ namespace RBX_Alt_Manager.Forms
             {
                 bool UsePresence = AccountManager.AccountControl.Get<bool>("UsePresence");
 
-                if (UsePresence) await Presence.UpdatePresence(Accounts.Select(a => a.LinkedAccount.UserID).ToArray());
-
-                foreach (ControlledAccount account in Accounts)
+                if (UsePresence)
                 {
-                    if (account.AutoRelaunch)
+                    long[] userIds = Accounts.Where(a => a.LinkedAccount != null).Select(a => a.LinkedAccount.UserID).ToArray();
+                    if (userIds.Length > 0)
+                        await Presence.UpdatePresence(userIds);
+                }
+
+                foreach (ControlledAccount account in Accounts.ToList())
+                {
+                    if (account.AutoRelaunch && account.LinkedAccount != null)
                     {
-                        if ((UsePresence && account.LinkedAccount.Presence.userPresenceType != UserPresenceType.InGame) || (!UsePresence && (DateTime.Now - account.LastPing).TotalSeconds > account.RelaunchDelay))
+                        bool shouldRelaunch = UsePresence
+                            ? (account.LinkedAccount.Presence != null && account.LinkedAccount.Presence.userPresenceType != UserPresenceType.InGame)
+                            : (DateTime.Now - account.LastPing).TotalSeconds > account.RelaunchDelay;
+
+                        if (shouldRelaunch)
                         {
                             Program.Logger.Info($"Relaunch Delay: {RelaunchDelay} | Current Time: {DateTime.Now}");
                             Program.Logger.Info($"Relaunching {account.Username} to {account.PlaceId}, time since last relaunch: {(DateTime.Now - account.LastPing).TotalSeconds} seconds [{account.LastPing}] | Linked: {account.LinkedAccount}");
@@ -517,8 +576,15 @@ namespace RBX_Alt_Manager.Forms
 
         private void AccountControl_FormClosing(object sender, FormClosingEventArgs e)
         {
+            OutputWriter?.Flush();
             e.Cancel = true;
             Visible = false;
+        }
+
+        private void AccountControl_Disposed(object sender, EventArgs e)
+        {
+            OutputWriter?.Dispose();
+            OutputWriter = null;
         }
 
         private void removeToolStripMenuItem_Click(object sender, EventArgs e)
@@ -535,8 +601,17 @@ namespace RBX_Alt_Manager.Forms
 
         private void copyJobIdToolStripMenuItem_Click(object sender, EventArgs e)
         {
-            if (AccountsView.SelectedObject != null)
-                Clipboard.SetText(((ControlledAccount)AccountsView.SelectedObject).InGameJobId);
+            if (AccountsView.SelectedObject is ControlledAccount selected && !string.IsNullOrEmpty(selected.InGameJobId))
+            {
+                try
+                {
+                    Clipboard.SetText(selected.InGameJobId);
+                }
+                catch (Exception ex)
+                {
+                    Program.Logger.Warn($"[AccountControl::copyJobIdToolStripMenuItem_Click] Failed to copy JobId to clipboard: {ex.Message}");
+                }
+            }
         }
 
         private void AllowExternalConnectionsCB_CheckedChanged(object sender, EventArgs e)
@@ -584,19 +659,22 @@ namespace RBX_Alt_Manager.Forms
         private void MinimizeRoblox_Click(object sender, EventArgs e)
         {
             foreach (Process p in Process.GetProcessesByName("RobloxPlayerBeta"))
-                Natives.PostMessage(p.MainWindowHandle, 0x0112, 0xF020, 0);
+                using (p)
+                    try { Natives.PostMessage(p.MainWindowHandle, 0x0112, 0xF020, 0); } catch { }
         }
 
         private void CloseRoblox_Click(object sender, EventArgs e)
         {
             foreach (Process p in Process.GetProcessesByName("RobloxPlayerBeta"))
-                try { p.Kill(); } catch { }
+                using (p)
+                    try { p.Kill(); } catch { }
         }
 
         private void MinimzeTimer_Tick(object sender, EventArgs e)
         {
             foreach (Process p in Process.GetProcessesByName("RobloxPlayerBeta"))
-                Natives.PostMessage(p.MainWindowHandle, 0x0112, 0xF020, 0);
+                using (p)
+                    try { Natives.PostMessage(p.MainWindowHandle, 0x0112, 0xF020, 0); } catch { }
         }
 
         private void CloseTimer_Tick(object sender, EventArgs e)
@@ -604,19 +682,30 @@ namespace RBX_Alt_Manager.Forms
             int ActualCount = 0;
             Process[] Processes = Process.GetProcessesByName("RobloxPlayerBeta");
 
-            foreach (Process p in Processes) if (p.MainWindowHandle != IntPtr.Zero) ActualCount++;
-
-            foreach (Process p in Processes)
-                try
-                { // Roblox's second process has elevated permissions meaning we won't be able to kill the second process unless we also have elevated permissions.
-                    if (ActualCount > MaxInstancesNum.Value)
-                        p.Kill();
-                    else if (AutoCloseType.SelectedIndex == 0 && (DateTime.Now - p.StartTime).TotalMinutes > (int)AutoCloseIntervalNum.Value) // Per Instance
-                        p.Kill();
-                    else if (AutoCloseType.SelectedIndex == 1) // Global
-                        p.Kill();
+            try
+            {
+                foreach (Process p in Processes)
+                {
+                    try { if (p.MainWindowHandle != IntPtr.Zero) ActualCount++; } catch { }
                 }
-                catch (Exception x) { Program.Logger.Error($"[AccountControl::CloseTimer_Tick] AutoClose: Cannot access Roblox process ({p.Id}): {x.Message}"); }
+
+                foreach (Process p in Processes)
+                    try
+                    { // Roblox's second process has elevated permissions meaning we won't be able to kill the second process unless we also have elevated permissions.
+                        if (ActualCount > MaxInstancesNum.Value)
+                            p.Kill();
+                        else if (AutoCloseType.SelectedIndex == 0 && (DateTime.Now - p.StartTime).TotalMinutes > (int)AutoCloseIntervalNum.Value) // Per Instance
+                            p.Kill();
+                        else if (AutoCloseType.SelectedIndex == 1) // Global
+                            p.Kill();
+                    }
+                    catch (Exception x) { Program.Logger.Error($"[AccountControl::CloseTimer_Tick] AutoClose: Cannot access Roblox process ({p.Id}): {x.Message}"); }
+            }
+            finally
+            {
+                foreach (Process p in Processes)
+                    p.Dispose();
+            }
         }
 
         private void AutoCloseCB_CheckedChanged(object sender, EventArgs e)
@@ -675,6 +764,8 @@ namespace RBX_Alt_Manager.Forms
 
         private void AutoCloseType_SelectedIndexChanged(object sender, EventArgs e)
         {
+            if (AutoCloseType.SelectedIndex < 0) return;
+
             CloseTimer.Interval = AutoCloseType.SelectedIndex == 0 ? 3000 : (int)AutoCloseIntervalNum.Value * 60 * 1000; // Per Instance = 0 | Global = 1
 
             if (!SettingsLoaded) return;
@@ -768,10 +859,18 @@ namespace RBX_Alt_Manager.Forms
 
         private void ClearDeadProcesses()
         {
-            foreach (Process process in Process.GetProcesses())
+            foreach (Process process in Process.GetProcessesByName("RobloxPlayerBeta"))
             {
-                if (process.ProcessName == "RobloxPlayerBeta" && Utilities.MD5(process.MainWindowTitle) == "6B19DD3A0E36191A937AB6FD96869A9D")
-                    process.Kill();
+                using (process)
+                {
+                    try
+                    {
+                        string title = process.MainWindowTitle;
+                        if (!string.IsNullOrEmpty(title) && Utilities.MD5(title) == "6B19DD3A0E36191A937AB6FD96869A9D")
+                            process.Kill();
+                    }
+                    catch { }
+                }
             }
         }
 

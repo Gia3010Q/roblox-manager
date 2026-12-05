@@ -615,7 +615,7 @@ namespace RBX_Alt_Manager
                         using var API = new RestClient("https://apis.roblox.com/");
                         var Response = await API.ExecutePostAsync(Request);
 
-                        if (Response.IsSuccessful && Response.Content.TryParseJson(out dynamic Info))
+                        if (Response.IsSuccessful && Response.Content.TryParseJson(out dynamic Info) && Info != null)
                         {
                             if (Info.privateServerInviteData != null && Info.privateServerInviteData?.status == "Valid")
                             {
@@ -867,8 +867,8 @@ namespace RBX_Alt_Manager
             if (dpResponse.StatusCode != HttpStatusCode.OK)
             {
                 string errMsg = null;
-                if (dpResponse.Content.TryParseJson(out JObject errObj))
-                    errMsg = errObj?["errors"]?[0]?["message"]?.Value<string>();
+                if (dpResponse.Content.TryParseJson(out JObject errObj) && errObj?["errors"] is JArray errs && errs.Count > 0)
+                    errMsg = errs[0]?["message"]?.Value<string>();
 
                 throw new Exception(errMsg ?? $"Something went wrong\n{dpResponse.StatusCode}: {dpResponse.Content}");
             }

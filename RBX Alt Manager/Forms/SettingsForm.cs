@@ -12,7 +12,15 @@ namespace RBX_Alt_Manager.Forms
     public partial class SettingsForm : Form
     {
         private bool SettingsLoaded = false;
-        private RegistryKey StartupKey;
+
+        private static void SetNumericValue(NumericUpDown control, decimal value) =>
+            control.Value = value.Clamp(control.Minimum, control.Maximum);
+
+        private static RegistryKey OpenStartupKey(bool writable)
+        {
+            try { return Registry.CurrentUser.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", writable); }
+            catch { return null; }
+        }
 
         public SettingsForm()
         {
@@ -25,7 +33,7 @@ namespace RBX_Alt_Manager.Forms
         private void SettingsForm_Load(object sender, EventArgs e)
         {
             AutoUpdateCB.Checked = AccountManager.General.Get<bool>("CheckForUpdates");
-            LaunchDelayNumber.Value = AccountManager.General.Get<decimal>("AccountJoinDelayMS");
+            SetNumericValue(LaunchDelayNumber, AccountManager.General.Get<decimal>("AccountJoinDelayMS"));
             SavePasswordCB.Checked = AccountManager.General.Get<bool>("SavePasswords");
             DisableAgingAlertCB.Checked = AccountManager.General.Get<bool>("DisableAgingAlert");
             HideMRobloxCB.Checked = AccountManager.General.Get<bool>("HideRbxAlert");
@@ -34,7 +42,7 @@ namespace RBX_Alt_Manager.Forms
             MultiRobloxCB.Checked = AccountManager.General.Get<bool>("EnableMultiRbx");
             AutoCookieRefreshCB.Checked = AccountManager.General.Get<bool>("AutoCookieRefresh");
             RegionFormatTB.Text = AccountManager.General.Get<string>("ServerRegionFormat");
-            MaxRecentGamesNumber.Value = AccountManager.General.Get<int>("MaxRecentGames");
+            SetNumericValue(MaxRecentGamesNumber, AccountManager.General.Get<int>("MaxRecentGames"));
 
             EnableDMCB.Checked = AccountManager.Developer.Get<bool>("DevMode");
             EnableWSCB.Checked = AccountManager.Developer.Get<bool>("EnableWebServer");
@@ -45,12 +53,12 @@ namespace RBX_Alt_Manager.Forms
             AllowAECB.Checked = AccountManager.WebServer.Get<bool>("AllowAccountEditing");
             AllowExternalConnectionsCB.Checked = AccountManager.WebServer.Get<bool>("AllowExternalConnections");
             PasswordTextBox.Text = AccountManager.WebServer.Get("Password");
-            PortNumber.Value = AccountManager.WebServer.Get<decimal>("WebServerPort");
+            SetNumericValue(PortNumber, AccountManager.WebServer.Get<decimal>("WebServerPort"));
 
             PresenceCB.Checked = AccountManager.General.Get<bool>("ShowPresence");
-            PresenceUpdateRateNum.Value = AccountManager.General.Get<int>("PresenceUpdateRate");
+            SetNumericValue(PresenceUpdateRateNum, AccountManager.General.Get<int>("PresenceUpdateRate"));
             UnlockFPSCB.Checked = AccountManager.General.Get<bool>("UnlockFPS");
-            MaxFPSValue.Value = AccountManager.General.Get<int>("MaxFPSValue");
+            SetNumericValue(MaxFPSValue, AccountManager.General.Get<int>("MaxFPSValue"));
 
             if (AccountManager.General.Exists("CustomClientSettings") && File.Exists(AccountManager.General.Get<string>("CustomClientSettings")))
             {
@@ -58,14 +66,18 @@ namespace RBX_Alt_Manager.Forms
                 UnlockFPSCB.Enabled = false;
             }
 
-            try { StartupKey = Registry.CurrentUser.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", true); } catch { }
-
-            if (StartupKey != null && StartupKey.GetValue(Application.ProductName) is string ExistingPath)
+            using (RegistryKey startupKey = OpenStartupKey(true))
             {
-                if (ExistingPath != Application.ExecutablePath) // fix the path if moved
-                    StartupKey.SetValue(Application.ProductName, Application.ExecutablePath);
+                if (startupKey?.GetValue(Application.ProductName) is string ExistingPath)
+                {
+                    if (ExistingPath != Application.ExecutablePath) // fix the path if moved
+                    {
+                        try { startupKey.SetValue(Application.ProductName, Application.ExecutablePath); }
+                        catch (Exception ex) { Program.Logger.Error($"[SettingsForm] Failed to update startup key: {ex.Message}"); }
+                    }
 
-                StartOnPCStartup.Checked = true;
+                    StartOnPCStartup.Checked = true;
+                }
             }
 
             SettingsLoaded = true;
@@ -139,18 +151,24 @@ namespace RBX_Alt_Manager.Forms
 
         private void DisableImagesCB_CheckedChanged(object sender, EventArgs e)
         {
+            if (!SettingsLoaded) return;
+
             AccountManager.General.Set("DisableImages", DisableImagesCB.Checked ? "true" : "false");
             AccountManager.IniSettings.Save("RAMSettings.ini");
         }
 
         private void ShuffleLowestServerCB_CheckedChanged(object sender, EventArgs e)
         {
+            if (!SettingsLoaded) return;
+
             AccountManager.General.Set("ShuffleChoosesLowestServer", ShuffleLowestServerCB.Checked ? "true" : "false");
             AccountManager.IniSettings.Save("RAMSettings.ini");
         }
 
         private void MultiRobloxCB_CheckedChanged(object sender, EventArgs e)
         {
+            if (!SettingsLoaded) return;
+
             AccountManager.General.Set("EnableMultiRbx", MultiRobloxCB.Checked ? "true" : "false");
             AccountManager.IniSettings.Save("RAMSettings.ini");
 
@@ -160,6 +178,8 @@ namespace RBX_Alt_Manager.Forms
 
         private void AutoCookieRefreshCB_CheckedChanged(object sender, EventArgs e)
         {
+            if (!SettingsLoaded) return;
+
             AccountManager.General.Set("AutoCookieRefresh", AutoCookieRefreshCB.Checked ? "true" : "false");
             AccountManager.IniSettings.Save("RAMSettings.ini");
 
@@ -171,10 +191,22 @@ namespace RBX_Alt_Manager.Forms
         {
             if (!SettingsLoaded) return;
 
-            if (StartOnPCStartup.Checked)
-                StartupKey?.SetValue(Application.ProductName, Application.ExecutablePath);
-            else
-                StartupKey?.DeleteValue(Application.ProductName);
+            using (RegistryKey startupKey = OpenStartupKey(true))
+            {
+                if (startupKey == null) return;
+
+                try
+                {
+                    if (StartOnPCStartup.Checked)
+                        startupKey.SetValue(Application.ProductName, Application.ExecutablePath);
+                    else
+                        startupKey.DeleteValue(Application.ProductName, throwOnMissingValue: false);
+                }
+                catch (Exception ex)
+                {
+                    Program.Logger.Error($"[SettingsForm] Failed to update startup key: {ex.Message}");
+                }
+            }
         }
 
         private void EncryptionSelectionButton_Click(object sender, EventArgs e)
@@ -331,11 +363,14 @@ namespace RBX_Alt_Manager.Forms
                     {
                         string FileName = Path.Combine(Program.DataDirectory.FullName, "CustomClientAppSettings.json");
 
-                        File.Copy(CustomClientSettingsDialog.FileName, FileName);
+                        File.Copy(CustomClientSettingsDialog.FileName, FileName, true);
                         AccountManager.General.Set("CustomClientSettings", FileName);
                     }
                     else
+                    {
                         MessageBox.Show("Invalid file selected, make sure it contains valid JSON", "Settings", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                        Remove();
+                    }
                 }
                 else
                     Remove();

@@ -20,43 +20,68 @@ namespace RBX_Alt_Manager.Classes
 
         public static RestClient PresenceClient = new RestClient("https://presence.roblox.com/");
 
-        public static async Task UpdatePresence(params long[] UserIds)
+        private static async Task<List<UserPresence>> FetchPresencesAsync(long[] userIds)
         {
-            if (!Utilities.IsConnectedToInternet()) return;
+            if (userIds == null || userIds.Length == 0 || !Utilities.IsConnectedToInternet())
+                return null;
 
-            List<Account> Updated = new List<Account>();
-            var Response = await PresenceClient.PostAsync((AccountManager.SelectedAccount ?? AccountManager.LastValidAccount)?.MakeRequest("v1/presence/users", Method.Post).AddJsonBody(new { userIds = UserIds }));
+            Account account = AccountManager.SelectedAccount ?? AccountManager.LastValidAccount;
+            if (account == null)
+                return null;
 
-            if (Response!= null && Response.IsSuccessful && JsonConvert.DeserializeObject(Response.Content) is JObject Data && Data.ContainsKey("userPresences"))
+            try
             {
-                foreach (var Presence in Data["userPresences"].ToObject<List<UserPresence>>())
-                    if (AccountManager.AccountsList.FirstOrDefault(acc => acc.UserID == Presence.userId) is Account account)
-                    {
-                        account.Presence = Presence;
+                RestRequest request = account.MakeRequest("v1/presence/users", Method.Post).AddJsonBody(new { userIds });
+                RestResponse response = await PresenceClient.PostAsync(request);
 
-                        Updated.Add(account);
-                    }
+                if (response == null || !response.IsSuccessful || string.IsNullOrWhiteSpace(response.Content))
+                    return null;
+
+                if (JsonConvert.DeserializeObject(response.Content) is JObject data && data["userPresences"] is JArray presencesToken)
+                    return presencesToken.ToObject<List<UserPresence>>();
+            }
+            catch (Exception ex)
+            {
+                Program.Logger.Error($"[Presence] Request failed: {ex.Message}");
             }
 
-            AccountManager.Instance.InvokeIfRequired(() => AccountManager.Instance.AccountsView.RefreshObjects(Updated));
+            return null;
+        }
+
+        public static async Task UpdatePresence(params long[] UserIds)
+        {
+            List<UserPresence> presences = await FetchPresencesAsync(UserIds);
+            if (presences == null) return;
+
+            List<Account> Updated = new List<Account>();
+
+            foreach (var Presence in presences)
+            {
+                if (Presence != null && AccountManager.AccountsList.FirstOrDefault(acc => acc.UserID == Presence.userId) is Account account)
+                {
+                    account.Presence = Presence;
+                    Updated.Add(account);
+                }
+            }
+
+            if (Updated.Count > 0)
+                AccountManager.Instance?.InvokeIfRequired(() => AccountManager.Instance.AccountsView.RefreshObjects(Updated));
         }
 
         public static async Task<Dictionary<long, UserPresence>> GetPresence(params long[] UserIds)
         {
-            if (!Utilities.IsConnectedToInternet()) return null;
+            List<UserPresence> presences = await FetchPresencesAsync(UserIds);
+            if (presences == null) return null;
 
             var Dict = new Dictionary<long, UserPresence>();
-            var Response = await PresenceClient.PostAsync((AccountManager.SelectedAccount ?? AccountManager.LastValidAccount)?.MakeRequest("v1/presence/users", Method.Post).AddJsonBody(new { userIds = UserIds }));
 
-            if (Response != null && Response.IsSuccessful && JsonConvert.DeserializeObject(Response.Content) is JObject Data && Data.ContainsKey("userPresences"))
+            foreach (var Presence in presences)
             {
-                foreach (var Presence in Data["userPresences"].ToObject<List<UserPresence>>())
-                    Dict.Add(Presence.userId, Presence);
-
-                return Dict;
+                if (Presence != null)
+                    Dict[Presence.userId] = Presence;
             }
 
-            return null;
+            return Dict;
         }
 
         public static async Task<UserPresence> GetPresenceSingular(long UserId) => ((await GetPresence(UserId)) is Dictionary<long, UserPresence> Dict && Dict.ContainsKey(UserId)) ? Dict[UserId] : null;
