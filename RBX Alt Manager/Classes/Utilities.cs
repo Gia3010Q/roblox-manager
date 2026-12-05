@@ -8,6 +8,7 @@ using RBX_Alt_Manager.Forms;
 using RestSharp;
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
@@ -44,6 +45,12 @@ public static class Utilities
 
     public static bool TryParseJson<T>(this string @this, out T result) // https://stackoverflow.com/a/51428508
     {
+        if (string.IsNullOrWhiteSpace(@this))
+        {
+            result = default;
+            return false;
+        }
+
         bool success = true;
         var settings = new JsonSerializerSettings
         {
@@ -101,9 +108,31 @@ public static Color Lerp(this Color s, Color t, float k)
 
     public static string GetCommandLine(this Process process)
     {
-        using ManagementObjectSearcher searcher = new ManagementObjectSearcher("SELECT CommandLine FROM Win32_Process WHERE ProcessId = " + process.Id);
-        using ManagementObjectCollection objects = searcher.Get();
-        return objects.Cast<ManagementBaseObject>().SingleOrDefault()?["CommandLine"]?.ToString();
+        if (process == null)
+            return null;
+
+        try
+        {
+            using ManagementObjectSearcher searcher = new ManagementObjectSearcher("SELECT CommandLine FROM Win32_Process WHERE ProcessId = " + process.Id);
+            using ManagementObjectCollection objects = searcher.Get();
+            return objects.Cast<ManagementBaseObject>().SingleOrDefault()?["CommandLine"]?.ToString();
+        }
+        catch (Win32Exception)
+        {
+            return null;
+        }
+        catch (InvalidOperationException)
+        {
+            return null;
+        }
+        catch (ManagementException)
+        {
+            return null;
+        }
+        catch (COMException)
+        {
+            return null;
+        }
     }
 
     public static async Task<string> GetRandomJobId(long PlaceId, bool ChooseLowestServer = false)
@@ -122,17 +151,15 @@ public static Color Lerp(this Color s, Color t, float k)
             RestRequest request = new RestRequest("v1/games/" + PlaceId + "/servers/public?sortOrder=Asc&limit=100" + (string.IsNullOrEmpty(Cursor) ? "" : "&cursor=" + Cursor), Method.Get);
             var response = await ServerList.GamesClient?.ExecuteAsync(request);
 
-            if (response == null || !response.IsSuccessful) return;
-
-            JObject Servers = JObject.Parse(response.Content);
+            if (response == null || !response.IsSuccessful || !response.Content.TryParseJson(out JObject Servers) || Servers == null) return;
 
             if (!Servers.ContainsKey("data")) return;
 
             Cursor = Servers["nextPageCursor"]?.Value<string>() ?? string.Empty;
 
             foreach (JToken a in Servers["data"])
-                if (a["playing"]?.Value<int>() != a["maxPlayers"]?.Value<int>() && a["playing"]?.Value<int>() > 0 && a["maxPlayers"]?.Value<int>() > 1)
-                    ValidServers.Add(a["id"].Value<string>());
+                if (a["playing"]?.Value<int>() != a["maxPlayers"]?.Value<int>() && a["playing"]?.Value<int>() > 0 && a["maxPlayers"]?.Value<int>() > 1 && a["id"]?.Value<string>() is string id)
+                    ValidServers.Add(id);
 
             if (!string.IsNullOrEmpty(Cursor) && !ChooseLowestServer)
                 await GetServers(Cursor);
@@ -332,12 +359,24 @@ public static Color Lerp(this Color s, Color t, float k)
 
     public static float GetScalingFactor() // https://stackoverflow.com/a/21450169
     {
-        Graphics g = Graphics.FromHwnd(IntPtr.Zero);
-        IntPtr desktop = g.GetHdc();
-        int LogicalScreenHeight = Natives.GetDeviceCaps(desktop, 10 /* VERTES */);
-        int PhysicalScreenHeight = Natives.GetDeviceCaps(desktop, 117 /* DESKTOPVERTRES */);
+        using (Graphics g = Graphics.FromHwnd(IntPtr.Zero))
+        {
+            IntPtr desktop = g.GetHdc();
+            try
+            {
+                int LogicalScreenHeight = Natives.GetDeviceCaps(desktop, 10 /* VERTES */);
+                int PhysicalScreenHeight = Natives.GetDeviceCaps(desktop, 117 /* DESKTOPVERTRES */);
 
-        return PhysicalScreenHeight / LogicalScreenHeight;
+                if (LogicalScreenHeight <= 0)
+                    return 1f;
+
+                return (float)PhysicalScreenHeight / LogicalScreenHeight;
+            }
+            finally
+            {
+                g.ReleaseHdc(desktop);
+            }
+        }
     }
 
     public static async Task<string> GetRegion()
@@ -383,6 +422,8 @@ public static class ImageExtensions
     public static void ColorImage(this Control control, int R, int G, int B)
     {
         Bitmap Image = control.GetImage(out PropertyInfo ImageProperty);
+        if (Image == null)
+            return;
 
         for (int x = 0; x < Image.Width; x++)
             for (int y = 0; y < Image.Height; y++)

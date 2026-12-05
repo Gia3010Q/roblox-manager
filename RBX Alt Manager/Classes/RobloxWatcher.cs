@@ -14,6 +14,8 @@ namespace RBX_Alt_Manager.Classes
     {
         public static readonly string HandlePath = Path.Combine(AppContext.BaseDirectory, "handle.bin");
 
+        internal static readonly object SyncLock = new object();
+
         public static HashSet<int> Seen = new HashSet<int>();
         public static List<RobloxProcess> Instances = new List<RobloxProcess>();
         public static bool VerifyDataModel = true;
@@ -47,58 +49,70 @@ namespace RBX_Alt_Manager.Classes
 
             foreach (var process in Process.GetProcessesByName("RobloxPlayerBeta"))
             {
-                if (process.MainWindowHandle == Focused) continue; // Entirely ignore focused windows
-
-                void Kill(string Reason) { Program.Logger.Info($"Attempting to kill process {process.Id}, reason: {Reason}"); try { process.Kill(); } catch { } }
-
-                string CommandLine = process.GetCommandLine();
-
-                // This ignores the second roblox process which would cause 268 (Unexpected client behavior) kicks if it were closed.
-                if (string.IsNullOrEmpty(CommandLine)) continue; // Roblox's second process
-                if (CommandLine.StartsWith("\\??\\")) continue; // Roblox's second process
-                if (!CommandLine.Contains("-t ") && !CommandLine.Contains("-j ")) continue; // Check if this process was ran with an authentcation token and a joinScript
-
+                bool ownershipTransferred = false;
                 try
                 {
-                    if ((DateTime.Now - process.StartTime).TotalSeconds > 30) // Roblox shouldn't take that long to startup, right? Surely nobody will be using a potato with these settings.
-                    {
-                        if (CloseIfMemoryLow && process.WorkingSet64 / 1024 / 1024 < MemoryLowValue)
-                            Kill($"Low Memory ({process.WorkingSet64 / 1024 / 1024} < {MemoryLowValue})");
+                    if (process.HasExited) continue;
+                    if (process.MainWindowHandle == Focused) continue; // Entirely ignore focused windows
 
-                        if (CloseIfWindowTitle && process.MainWindowTitle != ExpectedWindowTitle)
-                            Kill($"Window Title isn't {ExpectedWindowTitle}, got {process.MainWindowTitle}");
+                    void Kill(string Reason) { Program.Logger.Info($"Attempting to kill process {process.Id}, reason: {Reason}"); try { process.Kill(); } catch { } }
+
+                    string CommandLine = process.GetCommandLine();
+
+                    // This ignores the second roblox process which would cause 268 (Unexpected client behavior) kicks if it were closed.
+                    if (string.IsNullOrEmpty(CommandLine)) continue; // Roblox's second process
+                    if (CommandLine.StartsWith("\\??\\")) continue; // Roblox's second process
+                    if (!CommandLine.Contains("-t ") && !CommandLine.Contains("-j ")) continue; // Check if this process was ran with an authentcation token and a joinScript
+
+                    try
+                    {
+                        if ((DateTime.Now - process.StartTime).TotalSeconds > 30) // Roblox shouldn't take that long to startup, right? Surely nobody will be using a potato with these settings.
+                        {
+                            if (CloseIfMemoryLow && process.WorkingSet64 / 1024 / 1024 < MemoryLowValue)
+                                Kill($"Low Memory ({process.WorkingSet64 / 1024 / 1024} < {MemoryLowValue})");
+
+                            if (CloseIfWindowTitle && process.MainWindowTitle != ExpectedWindowTitle)
+                                Kill($"Window Title isn't {ExpectedWindowTitle}, got {process.MainWindowTitle}");
+                        }
+                    }
+                    catch (Exception x) { Program.Logger.Error($"[RobloxWatcher::CheckProcesses] Error with checking for Memory & Window Title: {x.Message}\n{x.StackTrace}"); }
+
+                    if (RememberWindowPositions && (DateTime.Now - process.StartTime).TotalSeconds > 30)
+                    {
+                        var TrackerMatch = Regex.Match(CommandLine, @"\-b (\d+)");
+                        string TrackerID = TrackerMatch.Success ? TrackerMatch.Groups[1].Value : string.Empty;
+
+                        if (AccountManager.AccountsList.FirstOrDefault(Account => Account.BrowserTrackerID == TrackerID) is Account account)
+                            try
+                            {
+                                Natives.GetWindowRect(process.MainWindowHandle, out Natives.RECT rect);
+
+                                account.SetField("Window_Position_X", $"{rect.Left:0}");
+                                account.SetField("Window_Position_Y", $"{rect.Top:0}");
+                                account.SetField("Window_Width", $"{rect.Right - rect.Left:0}");
+                                account.SetField("Window_Height", $"{rect.Bottom - rect.Top:0}");
+                            }
+                            catch { }
+                    }
+
+                    lock (SyncLock)
+                    {
+                        if (Seen.Contains(process.Id)) continue;
+
+                        Instances.Add(new RobloxProcess(process));
+                        Seen.Add(process.Id);
+                        ownershipTransferred = true;
                     }
                 }
-                catch (Exception x) { Program.Logger.Error($"[RobloxWatcher::CheckProcesses] Error with checking for Memory & Window Title: {x.Message}\n{x.StackTrace}"); }
-
-                if (RememberWindowPositions && (DateTime.Now - process.StartTime).TotalSeconds > 30)
+                catch (Exception x)
                 {
-                    var TrackerMatch = Regex.Match(CommandLine, @"\-b (\d+)");
-                    string TrackerID = TrackerMatch.Success ? TrackerMatch.Groups[1].Value : string.Empty;
-
-                    if (AccountManager.AccountsList.FirstOrDefault(Account => Account.BrowserTrackerID == TrackerID) is Account account)
-                        try
-                        {
-                            Natives.GetWindowRect(process.MainWindowHandle, out Natives.RECT rect);
-
-                            account.SetField("Window_Position_X", $"{rect.Left:0}");
-                            account.SetField("Window_Position_Y", $"{rect.Top:0}");
-                            account.SetField("Window_Width", $"{rect.Right - rect.Left:0}");
-                            account.SetField("Window_Height", $"{rect.Bottom - rect.Top:0}");
-                        }
-                        catch { }
+                    Program.Logger.Error($"[RobloxWatcher::CheckProcesses] Access to Process {process.Id} denied! This may be due to roblox being ran as admin or roblox's second process(This message can be ignored): {x.Message}");
                 }
-
-                if (Seen.Contains(process.Id)) continue;
-
-                try
+                finally
                 {
-                    if (process.HasExited) continue; // Will throw an exception if we have no access, wrapped in a try-catch to ignore Roblox's second process which is ran with elevated permissions
-
-                    Instances.Add(new RobloxProcess(process));
-                    Seen.Add(process.Id);
+                    if (!ownershipTransferred)
+                        try { process.Dispose(); } catch { }
                 }
-                catch (Exception x) { Program.Logger.Error($"[RobloxWatcher::CheckProcesses] Access to Process {process.Id} denied! This may be due to roblox being ran as admin or roblox's second process(This message can be ignored): {x.Message}"); }
             }
         }
 

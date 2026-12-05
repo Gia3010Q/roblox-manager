@@ -38,19 +38,24 @@ jobs:
           $item = Get-Item -LiteralPath $exePath
           Write-Host "Built EXE: $($item.FullName) ($($item.Length) bytes), FileVersion=$($item.VersionInfo.FileVersion)"
 
-          $stageDir = "dist\stage"
-          New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
-          Copy-Item -Path "build\Release\*" -Destination $stageDir -Recurse -Force
-          Get-ChildItem -Path $stageDir -Include "*.xml","*.pdb" -Recurse -File | Remove-Item -Force
-          Get-ChildItem -Path $stageDir -Force | Format-Table Name, Length, LastWriteTime
+          $liteDir = "dist\lite"
+          New-Item -ItemType Directory -Path $liteDir -Force | Out-Null
+          Copy-Item -LiteralPath $exePath -Destination $liteDir -Force
+          Compress-Archive -Path "$liteDir\*" -DestinationPath "dist\Roblox-Account-Manager-3.7.2-fixed.zip" -Force
 
-          Compress-Archive -Path "$stageDir\*" -DestinationPath "dist\Roblox-Account-Manager-3.7.2-fixed.zip" -Force
+          $fullDir = "dist\full"
+          New-Item -ItemType Directory -Path $fullDir -Force | Out-Null
+          Copy-Item -Path "build\Release\*" -Destination $fullDir -Recurse -Force
+          Get-ChildItem -Path $fullDir -Include "*.xml","*.pdb" -Recurse -File | Remove-Item -Force
+          Compress-Archive -Path "$fullDir\*" -DestinationPath "dist\Roblox-Account-Manager-3.7.2-full-with-cefsharp.zip" -Force
+
+          Get-ChildItem -Path "dist\*.zip" | Format-Table Name, Length
 
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
         with:
           name: Roblox-Account-Manager-3.7.2-fixed
-          path: dist/Roblox-Account-Manager-3.7.2-fixed.zip
+          path: dist/*.zip
 
       - name: Publish GitHub Release
         shell: pwsh
@@ -58,15 +63,16 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = "v3.7.2-fixed"
-          $zip = "dist/Roblox-Account-Manager-3.7.2-fixed.zip"
-          $notes = "Built from Roblox Account Manager 3.7.2.0 (base commit 73a291e). Fixed ClientSettingsPatcher folder discovery/ACL, Account.JoinServer null command-line crash, and AccountBrowser LoginTask #login-button selector."
+          $liteZip = "dist/Roblox-Account-Manager-3.7.2-fixed.zip"
+          $fullZip = "dist/Roblox-Account-Manager-3.7.2-full-with-cefsharp.zip"
+          $notes = "Built from Roblox Account Manager 3.7.2.0 (73a291e). Fixed ClientSettingsPatcher, Account.JoinServer/AdjustWindowPosition/SendFriendRequest/Pin/DisplayName, AccountBrowser LoginTask & proxy handling, AccountManager WebServer/Clipboard/PresenceCancellationToken, Utilities, RobloxWatcher, RobloxProcess, and ServerList."
           $ErrorActionPreference = "Continue"
           gh release view $tag *> $null
           $exists = ($LASTEXITCODE -eq 0)
           $ErrorActionPreference = "Stop"
           if ($exists) {
-            gh release upload $tag $zip --clobber
+            gh release upload $tag $liteZip $fullZip --clobber
             gh release edit $tag --title "Roblox Account Manager 3.7.2.0 (Fixed)" --notes $notes
           } else {
-            gh release create $tag $zip --title "Roblox Account Manager 3.7.2.0 (Fixed)" --notes $notes
+            gh release create $tag $liteZip $fullZip --title "Roblox Account Manager 3.7.2.0 (Fixed)" --notes $notes
           }

@@ -127,11 +127,11 @@ namespace RBX_Alt_Manager
 
             RestResponse response = AccountManager.AuthClient.Execute(request);
 
-            Parameter TicketHeader = response.Headers.FirstOrDefault(x => x.Name == "rbx-authentication-ticket");
+            Parameter TicketHeader = response?.Headers?.FirstOrDefault(x => string.Equals(x.Name, "rbx-authentication-ticket", StringComparison.OrdinalIgnoreCase));
 
-            if (TicketHeader != null)
+            if (TicketHeader != null && TicketHeader.Value != null)
             {
-                Ticket = (string)TicketHeader.Value;
+                Ticket = TicketHeader.Value.ToString();
 
                 return true;
             }
@@ -147,19 +147,19 @@ namespace RBX_Alt_Manager
 
             RestResponse response = AccountManager.AuthClient.Execute(request);
 
-            if (response.StatusCode != HttpStatusCode.Forbidden)
+            if (response == null || response.StatusCode != HttpStatusCode.Forbidden)
             {
-                Result = $"[{(int)response.StatusCode} {response.StatusCode}] {response.Content}";
+                Result = $"[{(int)(response?.StatusCode ?? 0)} {response?.StatusCode}] {response?.Content}";
                 return false;
             }
 
-            Parameter result = response.Headers.FirstOrDefault(x => x.Name == "x-csrf-token");
+            Parameter result = response.Headers?.FirstOrDefault(x => string.Equals(x.Name, "x-csrf-token", StringComparison.OrdinalIgnoreCase));
 
             string Token = string.Empty;
 
-            if (result != null)
+            if (result != null && result.Value != null)
             {
-                Token = (string)result.Value;
+                Token = result.Value.ToString();
                 LastUse = DateTime.Now;
 
                 AccountManager.LastValidAccount = this;
@@ -189,11 +189,9 @@ namespace RBX_Alt_Manager
 
             RestResponse response = AccountManager.AuthClient.Execute(request);
 
-            if (response.IsSuccessful && response.StatusCode == HttpStatusCode.OK)
+            if (response.IsSuccessful && response.StatusCode == HttpStatusCode.OK && response.Content.TryParseJson(out JObject pinInfo) && pinInfo != null)
             {
-                JObject pinInfo = JObject.Parse(response.Content);
-
-                if (!pinInfo["isEnabled"].Value<bool>() || (pinInfo["unlockedUntil"].Type != JTokenType.Null && pinInfo["unlockedUntil"].Value<int>() > 0)) return true;
+                if (!(pinInfo["isEnabled"]?.Value<bool>() ?? false) || (pinInfo["unlockedUntil"] != null && pinInfo["unlockedUntil"].Type != JTokenType.Null && pinInfo["unlockedUntil"].Value<int>() > 0)) return true;
             }
 
             if (!Internal) MessageBox.Show("Pin required!", Username, MessageBoxButtons.OK, MessageBoxIcon.Error);
@@ -216,10 +214,8 @@ namespace RBX_Alt_Manager
 
             RestResponse response = AccountManager.AuthClient.Execute(request);
 
-            if (response.IsSuccessful && response.StatusCode == HttpStatusCode.OK)
+            if (response.IsSuccessful && response.StatusCode == HttpStatusCode.OK && response.Content.TryParseJson(out JObject pinInfo) && pinInfo != null)
             {
-                JObject pinInfo = JObject.Parse(response.Content);
-
                 if (pinInfo["unlockedUntil"]?.Value<int>() > 0)
                     PinUnlocked = DateTime.Now.AddSeconds(pinInfo["unlockedUntil"].Value<int>());
 
@@ -842,7 +838,7 @@ namespace RBX_Alt_Manager
             if (response.StatusCode == HttpStatusCode.OK)
             {
                 Successful = true;
-                return Regex.IsMatch(response.Content, "\"joinScriptUrl\":[%s+]?null") ? response.Content : "Success";
+                return !string.IsNullOrEmpty(response.Content) && Regex.IsMatch(response.Content, "\"joinScriptUrl\":[%s+]?null") ? response.Content : "Success";
             }
             else
                 return $"Failed {response.StatusCode}: {response.Content} {response.ErrorMessage}";
@@ -853,7 +849,7 @@ namespace RBX_Alt_Manager
             if (!AccountManager.GetUserID(Username, out long UserId, out _)) return false;
             if (!GetCSRFToken(out string Token)) return false;
 
-            RestRequest friendRequest = MakeRequest($"/v1/users/{UserId}/request-friendship", Method.Post).AddHeader("X-CSRF-TOKEN", Token).AddJsonBody(string.Empty);
+            RestRequest friendRequest = MakeRequest($"/v1/users/{UserId}/request-friendship", Method.Post).AddHeader("X-CSRF-TOKEN", Token).AddHeader("Content-Type", "application/json").AddJsonBody(new { });
 
             RestResponse friendResponse = AccountManager.FriendsClient.Execute(friendRequest);
 
@@ -869,7 +865,13 @@ namespace RBX_Alt_Manager
             RestResponse dpResponse = AccountManager.UsersClient.Execute(dpRequest);
 
             if (dpResponse.StatusCode != HttpStatusCode.OK)
-                throw new Exception(JObject.Parse(dpResponse.Content)?["errors"]?[0]?["message"].Value<string>() ?? $"Something went wrong\n{dpResponse.StatusCode}: {dpResponse.Content}");
+            {
+                string errMsg = null;
+                if (dpResponse.Content.TryParseJson(out JObject errObj))
+                    errMsg = errObj?["errors"]?[0]?["message"]?.Value<string>();
+
+                throw new Exception(errMsg ?? $"Something went wrong\n{dpResponse.StatusCode}: {dpResponse.Content}");
+            }
         }
 
         public void SetAvatar(string AvatarJSONData)

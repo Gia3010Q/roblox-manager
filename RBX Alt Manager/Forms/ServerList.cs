@@ -417,9 +417,7 @@ namespace RBX_Alt_Manager
 
             JObject ProcessGames(RestResponse Response)
             {
-                if (Response.StatusCode != HttpStatusCode.OK) return null;
-
-                JObject Result = JObject.Parse(Response.Content);
+                if (Response == null || Response.StatusCode != HttpStatusCode.OK || !Response.Content.TryParseJson(out JObject Result) || Result == null) return null;
 
                 foreach (var game in Result.SelectTokens(NoTerm ? "$.games[*]" : "$.searchResults[*].contents[0]"))
                 {
@@ -441,7 +439,11 @@ namespace RBX_Alt_Manager
                 string Token = string.Empty;
 
                 for (int i = 0; i < Page + 1; i++)
-                                    Token = ProcessGames(await API.ExecuteAsync(new RestRequest($"search-api/omni-search?searchQuery={Term.Text}&pageToken={Token}&sessionId={Guid.NewGuid()}&pageType=all", Method.Get))).SelectToken("$.nextPageToken")?.Value<string>();
+                {
+                    JObject searchResult = ProcessGames(await API.ExecuteAsync(new RestRequest($"search-api/omni-search?searchQuery={Term.Text}&pageToken={Token}&sessionId={Guid.NewGuid()}&pageType=all", Method.Get)));
+                    Token = searchResult?.SelectToken("$.nextPageToken")?.Value<string>();
+                    if (string.IsNullOrEmpty(Token)) break;
+                }
             }            
 
             lock (RLLock)
@@ -628,9 +630,7 @@ namespace RBX_Alt_Manager
 
             Logger.Info($"MarketResponse for {PlaceId}: [{response.StatusCode}] {response.Content}");
 
-            if (response.IsSuccessful && response.StatusCode == HttpStatusCode.OK)
-            {
-                ProductInfo placeInfo = JsonConvert.DeserializeObject<ProductInfo>(response.Content);
+            if (response.IsSuccessful && response.StatusCode == HttpStatusCode.OK && response.Content.TryParseJson(out ProductInfo placeInfo) && placeInfo != null)
 
                 if (!string.IsNullOrEmpty(AccountManager.CurrentJobId) && AccountManager.CurrentJobId.Contains("privateServerLinkCode"))
                     AddFavoriteToList(new FavoriteGame($"{placeInfo.Name} (Private)", Convert.ToInt64(AccountManager.CurrentPlaceId), AccountManager.CurrentJobId, SaveFavorites));
@@ -731,9 +731,8 @@ namespace RBX_Alt_Manager
 
                     RestResponse response = await AccountManager.GameJoinClient.ExecuteAsync(request);
 
-                    if (response.StatusCode == HttpStatusCode.OK)
+                    if (response.StatusCode == HttpStatusCode.OK && response.Content.TryParseJson(out JObject JS) && JS != null)
                     {
-                        JObject JS = JObject.Parse(response.Content);
                         string IP = JS?["joinScript"]?.Value<JObject>()?["MachineAddress"]?.Value<string>() ?? string.Empty;
 
                         if (string.IsNullOrEmpty(IP))
@@ -751,7 +750,12 @@ namespace RBX_Alt_Manager
                         WC.Headers["User-Agent"] = $"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.{N2} (KHTML, like Gecko) Chrome/{string.Format("{0}.{1}.{2}.{3}", RNG.Next(93, 110), 0, RNG.Next(4950, 5162), RNG.Next(80, 212))} Safari/537.{N2}";
 
                         string IpJSON = await WC.DownloadStringTaskAsync(AccountManager.General.Get<string>("IPApiLink").Replace("<ip>", IP));
-                        JObject IPJS = JObject.Parse(IpJSON);
+                        if (!IpJSON.TryParseJson(out JObject IPJS) || IPJS == null)
+                        {
+                            server.region = "IP Error";
+                            ServerListView.InvokeIfRequired(() => ServerListView.RefreshObject(server));
+                            continue;
+                        }
                         string Format = AccountManager.General.Get<string>("ServerRegionFormat");
 
                         Logger.Info($"IP API Response: {IPJS}");
@@ -842,15 +846,13 @@ namespace RBX_Alt_Manager
 
             RestResponse DetailsResp = await DevelopClient.ExecuteAsync(DetailsReq);
 
-            if (DetailsResp.IsSuccessful)
+            if (DetailsResp.IsSuccessful && DetailsResp.Content.TryParseJson(out JObject Details) && Details != null)
             {
-                var Details = JObject.Parse(DetailsResp.Content);
-
                 if (Details.ContainsKey("data"))
                     Callback(Details);
 
-                if (Details.ContainsKey("nextPageCursor") && !string.IsNullOrEmpty(Details["nextPageCursor"].Value<string>()))
-                    GetUniversePlaces(UniverseId, Callback, Details["nextPageCursor"].Value<string>());
+                if (Details.ContainsKey("nextPageCursor") && !string.IsNullOrEmpty(Details["nextPageCursor"]?.Value<string>()))
+                    await GetUniversePlaces(UniverseId, Callback, Details["nextPageCursor"].Value<string>());
             }
         }
 
@@ -952,10 +954,8 @@ namespace RBX_Alt_Manager
 
             RestResponse DetailsResp = await AccountManager.AvatarClient.ExecuteAsync(OutfitsRequest);
 
-            if (DetailsResp.IsSuccessful)
+            if (DetailsResp.IsSuccessful && DetailsResp.Content.TryParseJson(out JObject Details) && Details != null)
             {
-                var Details = JObject.Parse(DetailsResp.Content);
-
                 if (Details.ContainsKey("data"))
                     foreach (var Outfit in Details["data"])
                         OutfitsPanel.Controls.Add(new AvatarControl(Outfit["name"].Value<string>(), Outfit["id"].Value<long>()));

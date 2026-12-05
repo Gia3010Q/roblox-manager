@@ -99,7 +99,7 @@ namespace RBX_Alt_Manager.Classes
             if (string.IsNullOrEmpty(Url)) Url = "https://roblox.com/";
 
             if (Position != null && Index >= 0 && ScreenGrid != null && ScreenGrid.Count > 0)
-                Position = ScreenGrid[Index % (ScreenGrid.Count - 1)];
+                Position = ScreenGrid[Index % ScreenGrid.Count];
             else
                 Position = new Vector2(Screen.PrimaryScreen.WorkingArea.Width / 2 - (Size.X / 2), Screen.PrimaryScreen.WorkingArea.Height / 2 - (Size.Y / 2));
 
@@ -138,16 +138,23 @@ namespace RBX_Alt_Manager.Classes
                     if (i > Proxies.Count - 1) break;
 
                     ProxyString = Proxies[i];
+                    string proxyUsername = string.Empty;
+                    string proxyPassword = string.Empty;
 
                     if (!ProxyString.Contains("://"))
                         ProxyString = $"http://{ProxyString}";
 
-                    Uri ProxyUri = new Uri(ProxyString);
+                    if (!Uri.TryCreate(ProxyString, UriKind.Absolute, out Uri ProxyUri) || ProxyUri.Port <= 0)
+                    {
+                        ProxyString = string.Empty;
+                        continue;
+                    }
 
                     if (ProxyUri.UserInfo.Contains(':'))
                     {
-                        Username = ProxyUri.UserInfo.Split(':')[0];
-                        Password = ProxyUri.UserInfo.Split(':')[1];
+                        string[] userParts = ProxyUri.UserInfo.Split(new[] { ':' }, 2);
+                        proxyUsername = userParts[0];
+                        proxyPassword = userParts[1];
                     }
 
                     ProxyType Protocol = ProxyType.Http;
@@ -157,11 +164,17 @@ namespace RBX_Alt_Manager.Classes
                     else if (ProxyUri.Scheme == "socks4")
                         Protocol = ProxyType.Socks4;
 
-                    Proxy = new ProxyClient(ProxyUri.Host, ProxyUri.Port, Username, Password, Protocol);
+                    Proxy = new ProxyClient(ProxyUri.Host, ProxyUri.Port, proxyUsername, proxyPassword, Protocol);
 
                     using (var Handler = new HttpClientHandler() { Proxy = Proxy })
                     using (var Client = new HttpClient(Handler) { Timeout = TimeSpan.FromMilliseconds(Timeout) })
-                        try { (await Client.GetAsync("https://auth.roblox.com/")).EnsureSuccessStatusCode(); } catch { ProxyString = string.Empty; }
+                        try { (await Client.GetAsync("https://auth.roblox.com/")).EnsureSuccessStatusCode(); }
+                        catch
+                        {
+                            ProxyString = string.Empty;
+                            try { Proxy.Dispose(); } catch { }
+                            Proxy = null;
+                        }
 
                     if (!string.IsNullOrEmpty(ProxyString)) break;
                 }
@@ -186,7 +199,13 @@ namespace RBX_Alt_Manager.Classes
 
             if (Proxy != null) browser.Disconnected += (s, e) => Proxy.Dispose();
 
-            await page.SetUserAgentAsync("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/111.0.0.0 Safari/537.36");
+            try
+            {
+                string userAgent = await browser.GetUserAgentAsync();
+                if (!string.IsNullOrEmpty(userAgent) && userAgent.Contains("HeadlessChrome"))
+                    await page.SetUserAgentAsync(userAgent.Replace("HeadlessChrome", "Chrome"));
+            }
+            catch { }
 
             if (Config?.PreNavigateActions != null)
                 foreach (var action in Config.PreNavigateActions)

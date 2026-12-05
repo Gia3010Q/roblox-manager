@@ -944,8 +944,10 @@ namespace RBX_Alt_Manager
 
             WSPassword ??= string.Empty;
 
-            string Body = new StreamReader(request.InputStream).ReadToEnd();
-            string Method = AbsolutePath.Substring(1);
+            string Body;
+            using (var reader = new StreamReader(request.InputStream, request.ContentEncoding ?? Encoding.UTF8))
+                Body = reader.ReadToEnd();
+            string Method = AbsolutePath.Length > 0 ? AbsolutePath.Substring(1) : string.Empty;
             string Account = request.QueryString["Account"];
             string Password = request.QueryString["Password"];
 
@@ -967,7 +969,8 @@ namespace RBX_Alt_Manager
                     Names += acc.Username + ",";
                 }
 
-                return Reply(Names.Remove(Names.Length - 1), true, Raw: Names.Remove(Names.Length - 1));
+                Names = Names.TrimEnd(',');
+                return Reply(Names, true, Raw: Names);
             }
 
             if (Method == "GetAccountsJson")
@@ -1016,10 +1019,16 @@ namespace RBX_Alt_Manager
             if (Method == "GetBrowserTrackerIDs")
             {
                 string GroupFilter = request.QueryString?["Group"] ?? string.Empty;
+                var trackerIds = new Dictionary<long, string>();
 
-                return Reply(JsonConvert.SerializeObject(AccountsList
-                    .Where(acc => string.IsNullOrEmpty(GroupFilter) || acc.Group == GroupFilter)
-                    .ToDictionary(key => key.UserID, v => v.BrowserTrackerID)), true);
+                foreach (Account acc in AccountsList)
+                {
+                    if (!string.IsNullOrEmpty(GroupFilter) && acc.Group != GroupFilter) continue;
+
+                    trackerIds[acc.UserID] = acc.BrowserTrackerID;
+                }
+
+                return Reply(JsonConvert.SerializeObject(trackerIds), true);
             }
 
             if (string.IsNullOrEmpty(Account)) return Reply("Empty Account", false);
@@ -1045,10 +1054,13 @@ namespace RBX_Alt_Manager
                 string FollowUser = request.QueryString["FollowUser"];
                 string JoinVIP = request.QueryString["JoinVIP"];
 
-                string Res = string.Empty; account.JoinServer(PlaceId, JobID, FollowUser == "true", JoinVIP == "true").ContinueWith(result => Res = result.Result);
-                bool Success = Res == "Success";
+                _ = account.JoinServer(PlaceId, JobID, FollowUser == "true", JoinVIP == "true").ContinueWith(t =>
+                {
+                    if (t.IsFaulted && t.Exception != null)
+                        Program.Logger.Error($"[WebServer::LaunchAccount] JoinServer faulted for {Account}: {t.Exception}");
+                }, TaskScheduler.Default);
 
-                return Reply(Success ? $"Launched {Account} to {PlaceId}" : Res, Success);
+                return Reply($"Launched {Account} to {PlaceId}", true);
             }
 
             if (Method == "FollowUser") // https://github.com/ic3w0lf22/Roblox-Account-Manager/pull/52
@@ -1060,10 +1072,13 @@ namespace RBX_Alt_Manager
                 if (!GetUserID(User, out long UserId, out var Response))
                     return Reply($"[{Response.StatusCode} {Response.StatusDescription}] Failed to get UserId: {Response.Content}", false);
 
-                string Res = string.Empty; account.JoinServer(UserId, "", true).ContinueWith(result => Res = result.Result);
-                bool Success = Res == "Success";
+                _ = account.JoinServer(UserId, "", true).ContinueWith(t =>
+                {
+                    if (t.IsFaulted && t.Exception != null)
+                        Program.Logger.Error($"[WebServer::FollowUser] JoinServer faulted for {Account}: {t.Exception}");
+                }, TaskScheduler.Default);
 
-                return Reply($"Joining {User}'s game on {Account}", Success);
+                return Reply($"Joining {User}'s game on {Account}", true);
             }
 
             if (Method == "GetCSRFToken") return Reply(Token, true);
@@ -1104,10 +1119,13 @@ namespace RBX_Alt_Manager
 
             if (Method == "SetRecommendedServer") // currently patched / doesn't work anymore
             {
-                int attempts = 0;
-                string res = "-1";
+                if (RBX_Alt_Manager.ServerList.servers == null || RBX_Alt_Manager.ServerList.servers.Count == 0)
+                    return Reply("No servers available", false);
 
-                for (int i = RBX_Alt_Manager.ServerList.servers.Count - 1; i > 0; i--)
+                int attempts = 0;
+                string res = string.Empty;
+
+                for (int i = RBX_Alt_Manager.ServerList.servers.Count - 1; i >= 0; i--)
                 {
                     if (attempts > 10)
                         return Reply("Too many failed attempts", false);
@@ -1127,9 +1145,7 @@ namespace RBX_Alt_Manager
                         return Reply(res, iSuccess);
                 }
 
-                bool Success = !string.IsNullOrEmpty(res);
-
-                return Reply(Success ? "Failed" : res, Success);
+                return Reply(string.IsNullOrEmpty(res) ? "Failed" : res, false);
             }
 
             if (Method == "GetField" && !string.IsNullOrEmpty(request.QueryString["Field"])) return Reply(account.GetField(request.QueryString["Field"]), true);
@@ -1160,7 +1176,7 @@ namespace RBX_Alt_Manager
 
             if (Method == "SetAlias" && !string.IsNullOrEmpty(Body))
             {
-                if (!WebServer.Get<bool>("AllowAccountEditing")) return Reply("Method `SetAlias` not allowed", false, Raw: "Method not allowed");
+                if (!WebServer.Get<bool>("AllowAccountEditing")) return Reply("Method `SetAlias` not allowed", false, 401, Raw: "Method not allowed");
 
                 account.Alias = Body;
                 UpdateAccountView(account);
@@ -1169,7 +1185,7 @@ namespace RBX_Alt_Manager
             }
             if (Method == "SetDescription" && !string.IsNullOrEmpty(Body))
             {
-                if (!WebServer.Get<bool>("AllowAccountEditing")) Reply("Method `SetDescription` not allowed", false, Raw: "Method not allowed");
+                if (!WebServer.Get<bool>("AllowAccountEditing")) return Reply("Method `SetDescription` not allowed", false, 401, Raw: "Method not allowed");
 
                 account.Description = Body;
                 UpdateAccountView(account);
@@ -1178,7 +1194,7 @@ namespace RBX_Alt_Manager
             }
             if (Method == "AppendDescription" && !string.IsNullOrEmpty(Body))
             {
-                if (!WebServer.Get<bool>("AllowAccountEditing")) return V2 ? WebServerResponse("Method `AppendDescription` not allowed", false) : "Method not allowed";
+                if (!WebServer.Get<bool>("AllowAccountEditing")) return Reply("Method `AppendDescription` not allowed", false, 401, Raw: "Method not allowed");
 
                 account.Description += Body;
                 UpdateAccountView(account);
@@ -1511,7 +1527,7 @@ namespace RBX_Alt_Manager
         {
             string NewText = string.Empty;
 
-            if (Uri.TryCreate(PlaceID.Text, UriKind.Absolute, out Uri Link))
+            if (Uri.TryCreate(PlaceID.Text, UriKind.Absolute, out Uri Link) && Link.Segments.Length >= 2)
             {
                 if (Link.Segments[1] == "games/" && Link.Segments.Length >= 3)
                     NewText = Link.Segments[2];
@@ -2198,21 +2214,37 @@ namespace RBX_Alt_Manager
             if (!General.Get<bool>("ShowPresence")) return;
 
             if (PresenceCancellationToken != null)
-                PresenceCancellationToken.Cancel();
+            {
+                try { PresenceCancellationToken.Cancel(); } catch { }
+                try { PresenceCancellationToken.Dispose(); } catch { }
+            }
 
-            PresenceCancellationToken = new CancellationTokenSource();
+            var cts = new CancellationTokenSource();
+            PresenceCancellationToken = cts;
 
-            var Token = PresenceCancellationToken.Token;
+            var Token = cts.Token;
 
             Task.Run(async () =>
             {
-                await Task.Delay(3500); // Wait until the user has stopped scrolling before updating account presence
+                try
+                {
+                    await Task.Delay(3500, Token); // Wait until the user has stopped scrolling before updating account presence
+                }
+                catch (TaskCanceledException)
+                {
+                    return;
+                }
 
-                if (Token.IsCancellationRequested)
+                if (Token.IsCancellationRequested || IsDisposed || AccountsView.IsDisposed || !AccountsView.IsHandleCreated)
                     return;
 
-                AccountsView.InvokeIfRequired(async () => await UpdatePresence());
-            }, PresenceCancellationToken.Token);
+                try
+                {
+                    AccountsView.InvokeIfRequired(async () => await UpdatePresence());
+                }
+                catch (ObjectDisposedException) { }
+                catch (InvalidOperationException) { }
+            }, Token);
         }
 
         private async Task UpdatePresence()
@@ -2243,15 +2275,19 @@ namespace RBX_Alt_Manager
             if (Prompts.Exists("VIPToolTipCount") && Prompts.Get<int>("VIPToolTipCount") > 2)
                 return;
 
-            if (Clipboard.ContainsText() && Clipboard.GetText().Contains("?privateServerLinkCode="))
+            try
             {
-                if (Prompts.Exists("VIPToolTipCount") && Prompts.Get<int>("VIPToolTipCount") is int Count)
-                    Prompts.Set("VIPToolTipCount", $"{Count + 1}");
-                else
-                    Prompts.Set("VIPToolTipCount", "1");
+                if (Clipboard.ContainsText() && Clipboard.GetText().Contains("?privateServerLinkCode="))
+                {
+                    if (Prompts.Exists("VIPToolTipCount") && Prompts.Get<int>("VIPToolTipCount") is int Count)
+                        Prompts.Set("VIPToolTipCount", $"{Count + 1}");
+                    else
+                        Prompts.Set("VIPToolTipCount", "1");
 
-                SaveTooltip.Show("Looking to join a private server?\nPaste the entire link into the 'PlaceId' box.", PlaceID);
+                    SaveTooltip.Show("Looking to join a private server?\nPaste the entire link into the 'PlaceId' box.", PlaceID);
+                }
             }
+            catch { }
         }
 
         private void PlaceID_MouseClick(object sender, MouseEventArgs e)

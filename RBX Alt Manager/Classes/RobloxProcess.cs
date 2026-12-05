@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -26,7 +27,8 @@ namespace RBX_Alt_Manager.Classes
 
         const string TimestampRegex = @"[\d+\-]+T[\d+:]+\.\w+Z,[\d.+]+,\w+,\d+[\s+]?";
 
-        private static readonly Dictionary<string, string> Matches = new Dictionary<string, string>{
+        private static readonly ConcurrentDictionary<string, string> Matches = new ConcurrentDictionary<string, string>(new Dictionary<string, string>
+        {
             { "DataModelInit", @"\[FLog::UGCGameController\] UGCGameController, initialized DataModel\((\w+)\)" },
             { "DataModelInit2", @"\[FLog::SurfaceController\] SurfaceController\[_:1\]::start dataModel\((\w+)\)" },
             { "DataModelStop", @"\[FLog::UGCGameController\] UGCGameController::leave \(blocking:\d+\) dataModel\((\w+)\)" },
@@ -34,7 +36,7 @@ namespace RBX_Alt_Manager.Classes
             { "DataModelPause", @"\[FLog::SurfaceController\] SurfaceController\[_:1\]::pause dataModel\((\w+)\), view\(\w+\), destroyView:\d+\." },
             { "ReturnToApp1", @"\[FLog::SingleSurfaceApp\] returnToLuaApp: \.\.\. App not yet initialized, returning from game\." },
             { "ReturnToApp2", @"\[FLog::SingleSurfaceApp\] returnToLuaApp: \.\.\. App has been initialized, returning from game\." }
-        };
+        });
 
         public static async void UpdateMatches()
         {
@@ -46,14 +48,13 @@ namespace RBX_Alt_Manager.Classes
 
                     foreach (string Line in MatchList.Split('\n'))
                     {
-                        int Split = Line.IndexOf('='); if (Split < 0) continue;
+                        string trimmed = Line.TrimEnd('\r');
+                        int Split = trimmed.IndexOf('='); if (Split < 0) continue;
 
-                        string Name = Line.Substring(0, Split);
-                        string Value = Line.Substring(Split + 1);
+                        string Name = trimmed.Substring(0, Split);
+                        string Value = trimmed.Substring(Split + 1);
 
-                        if (Matches.ContainsKey(Name)) Matches.Remove(Name);
-
-                        Matches.Add(Name, Value);
+                        Matches[Name] = Value;
                     }
                 }
             }
@@ -90,11 +91,15 @@ namespace RBX_Alt_Manager.Classes
 
                     RobloxWatcher.LogFileRead -= ReadLogFile;
 
-                    RobloxWatcher.Instances.Remove(this);
-                    RobloxWatcher.Seen.Remove(RbxProcess.Id);
+                    lock (RobloxWatcher.SyncLock)
+                    {
+                        RobloxWatcher.Instances.Remove(this);
+                        RobloxWatcher.Seen.Remove(RbxProcess.Id);
+                    }
 
                     LogStream?.Dispose();
                     WaitForExitTimer?.Dispose();
+                    try { RbxProcess.Dispose(); } catch { }
                 }
                 catch (Exception x) { Program.Logger.Error($"[RobloxProcess::ctor] WaitForExit Error: {x}"); }
             };
@@ -213,8 +218,8 @@ namespace RBX_Alt_Manager.Classes
             Program.Logger.Info($"Attempting to kill process {RbxProcess.Id}, reason: {Reason}");
             StreamDisposed = true;
 
-            LogStream.Dispose();
-            RbxProcess.Kill();
+            LogStream?.Dispose();
+            try { RbxProcess.Kill(); } catch { }
 
             return true;
         }
@@ -222,7 +227,11 @@ namespace RBX_Alt_Manager.Classes
         private async Task WaitForLogPath()
         {
             if (LogFileRetries > 30) return;
-            if (RbxProcess.HasExited) return;
+            if (!File.Exists(RobloxWatcher.HandlePath)) return;
+
+            bool hasExited;
+            try { hasExited = RbxProcess.HasExited; } catch { return; }
+            if (hasExited) return;
 
             Program.Logger.Info($"Attempting to find LogFile for {RbxProcess.Id}, retries: {LogFileRetries}");
 
@@ -236,12 +245,14 @@ namespace RBX_Alt_Manager.Classes
                 Arguments = "-p " + RbxProcess.Id
             };
 
-            Process HandleProc = Process.Start(handle);
+            string output = string.Empty;
+            using (Process HandleProc = Process.Start(handle))
+            {
+                if (HandleProc == null) return;
 
-            HandleProc.WaitForExit(6000);
-
-            StreamReader reader = HandleProc.StandardOutput;
-            string output = reader.ReadToEnd();
+                output = HandleProc.StandardOutput.ReadToEnd();
+                HandleProc.WaitForExit(6000);
+            }
 
             Match LogMatch = Regex.Match(output, @"\w+: File.+(\w+:.+\\logs\\)([\d+.]+_\w+_Player_\w+_last.log)");
 
