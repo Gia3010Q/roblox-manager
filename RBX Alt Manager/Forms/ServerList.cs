@@ -630,7 +630,16 @@ namespace RBX_Alt_Manager
 
             Logger.Info($"MarketResponse for {PlaceId}: [{response.StatusCode}] {response.Content}");
 
-            if (response.IsSuccessful && response.StatusCode == HttpStatusCode.OK && response.Content.TryParseJson(out ProductInfo placeInfo) && placeInfo != null)
+            if (response.IsSuccessful && response.StatusCode == HttpStatusCode.OK)
+            {
+                ProductInfo placeInfo = null;
+                try { if (!string.IsNullOrWhiteSpace(response.Content)) placeInfo = JsonConvert.DeserializeObject<ProductInfo>(response.Content); } catch { }
+
+                if (placeInfo == null)
+                {
+                    MessageBox.Show($"[{response.StatusCode} {response.StatusDescription}]\n{response.Content}", $"Can't add {PlaceId} to favorites!", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    return;
+                }
 
                 if (!string.IsNullOrEmpty(AccountManager.CurrentJobId) && AccountManager.CurrentJobId.Contains("privateServerLinkCode"))
                     AddFavoriteToList(new FavoriteGame($"{placeInfo.Name} (Private)", Convert.ToInt64(AccountManager.CurrentPlaceId), AccountManager.CurrentJobId, SaveFavorites));
