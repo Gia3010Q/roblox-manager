@@ -5,9 +5,11 @@ using RBX_Alt_Manager.Forms;
 using RestSharp;
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Management;
 using System.Net;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
@@ -500,6 +502,9 @@ namespace RBX_Alt_Manager
         {
             Code = "";
 
+            if (string.IsNullOrEmpty(response?.Content))
+                return false;
+
             Match match = Regex.Match(response.Content, "Roblox.GameLauncher.joinPrivateGame\\(\\d+\\,\\s*'(\\w+\\-\\w+\\-\\w+\\-\\w+\\-\\w+)'");
 
             if (match.Success && match.Groups.Count == 2)
@@ -510,6 +515,43 @@ namespace RBX_Alt_Manager
             }
 
             return false;
+        }
+
+        private static bool TryGetBrowserTrackerId(Process process, out string trackerId)
+        {
+            trackerId = string.Empty;
+
+            if (process == null)
+                return false;
+
+            try
+            {
+                if (process.HasExited)
+                    return false;
+
+                string commandLine = process.GetCommandLine();
+                if (string.IsNullOrEmpty(commandLine))
+                    return false;
+
+                Match trackerMatch = Regex.Match(commandLine, @"\-b (\d+)");
+                if (!trackerMatch.Success)
+                    return false;
+
+                trackerId = trackerMatch.Groups[1].Value;
+                return !string.IsNullOrEmpty(trackerId);
+            }
+            catch (Win32Exception)
+            {
+                return false;
+            }
+            catch (InvalidOperationException)
+            {
+                return false;
+            }
+            catch (ManagementException)
+            {
+                return false;
+            }
         }
 
         public async Task<string> JoinServer(long PlaceID, string JobID = "", bool FollowUser = false, bool JoinVIP = false, bool Internal = false) // oh god i am not refactoring everything to be async im sorry
@@ -534,14 +576,11 @@ namespace RBX_Alt_Manager
                 {
                     try
                     {
-                        foreach(Process proc in Process.GetProcessesByName("RobloxPlayerBeta"))
+                        foreach (Process proc in Process.GetProcessesByName("RobloxPlayerBeta"))
                         {
-                            var TrackerMatch = Regex.Match(proc.GetCommandLine(), @"\-b (\d+)");
-                            string TrackerID = TrackerMatch.Success ? TrackerMatch.Groups[1].Value : string.Empty;
-
-                            if (TrackerID == BrowserTrackerID)
+                            try
                             {
-                                try // ignore ObjectDisposedExceptions
+                                if (TryGetBrowserTrackerId(proc, out string TrackerID) && TrackerID == BrowserTrackerID)
                                 {
                                     proc.CloseMainWindow();
                                     await Task.Delay(250);
@@ -549,7 +588,16 @@ namespace RBX_Alt_Manager
                                     await Task.Delay(250);
                                     proc.Kill();
                                 }
-                                catch { }
+                            }
+                            catch (Win32Exception) { }
+                            catch (InvalidOperationException) { }
+                            catch (Exception x)
+                            {
+                                Program.Logger.Warn($"[Account::JoinServer] Failed to inspect or close process for {Username}: {x.Message}");
+                            }
+                            finally
+                            {
+                                proc.Dispose();
                             }
                         }
                     }
@@ -603,7 +651,7 @@ namespace RBX_Alt_Manager
 
                             RestResponse result = await AccountManager.Web13Client.ExecuteAsync(request);
 
-                            if (result.StatusCode == HttpStatusCode.OK && ParseAccessCode(response, out AccessCode))
+                            if (result.StatusCode == HttpStatusCode.OK && ParseAccessCode(result, out AccessCode))
                                 JoinVIP = true;
                         }
                     }
@@ -656,7 +704,13 @@ namespace RBX_Alt_Manager
                 {
                     // TODO: Scan for other versions instead of always using LIVE channel
                     
-                    string RPath = @"C:\Program Files (x86)\Roblox\Versions\" + AccountManager.CurrentVersion;
+                    string RPath = Path.Combine(Environment.GetEnvironmentVariable("ProgramW6432") ?? Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"Roblox\Versions\" + AccountManager.CurrentVersion);
+
+                    if (!Directory.Exists(RPath))
+                        RPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"Roblox\Versions\" + AccountManager.CurrentVersion);
+
+                    if (!Directory.Exists(RPath))
+                        RPath = @"C:\Program Files (x86)\Roblox\Versions\" + AccountManager.CurrentVersion;
 
                     if (!Directory.Exists(RPath))
                         RPath = Path.Combine(Environment.GetEnvironmentVariable("LocalAppData"), @"Roblox\Versions\" + AccountManager.CurrentVersion);
@@ -741,20 +795,29 @@ namespace RBX_Alt_Manager
 
                 foreach (var process in Process.GetProcessesByName("RobloxPlayerBeta").Reverse())
                 {
-                    if (process.MainWindowHandle == IntPtr.Zero) continue;
+                    try
+                    {
+                        if (process.HasExited) continue;
 
-                    string CommandLine = process.GetCommandLine();
+                        IntPtr windowHandle = process.MainWindowHandle;
+                        if (windowHandle == IntPtr.Zero) continue;
 
-                    var TrackerMatch = Regex.Match(CommandLine, @"\-b (\d+)");
-                    string TrackerID = TrackerMatch.Success ? TrackerMatch.Groups[1].Value : string.Empty;
+                        if (!TryGetBrowserTrackerId(process, out string TrackerID) || TrackerID != BrowserTrackerID)
+                            continue;
 
-                    if (TrackerID != BrowserTrackerID) continue;
+                        Found = true;
 
-                    Found = true;
+                        Natives.MoveWindow(windowHandle, PosX, PosY, Width, Height, true);
 
-                    Natives.MoveWindow(process.MainWindowHandle, PosX, PosY, Width, Height, true);
-
-                    break;
+                        break;
+                    }
+                    catch (Win32Exception) { }
+                    catch (InvalidOperationException) { }
+                    catch (ManagementException) { }
+                    finally
+                    {
+                        process.Dispose();
+                    }
                 }
 
                 if (Found) break;
